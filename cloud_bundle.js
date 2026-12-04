@@ -10931,7 +10931,6 @@ SF.modules.register(new SF.EventsListModule());
     const CHUNK_LIMIT = 20;
     const DAILY_HELP_MAX = 15;
     const FARM_CACHE_TTL_MS = 25000;
-    const AUTO_FETCH_COOLDOWN_MS = 15000;
     const RECENT_HELP_TTL_MS = 12000;
     const CLOSURE_DEDUP_WINDOW_MS = 120000;
 
@@ -11014,7 +11013,6 @@ SF.modules.register(new SF.EventsListModule());
     const _recentNotify = new Map();
     const _knownGuildNoticeSnapshot = new Map();
     const _inflightFarmFetches = new Set();
-    const _autoFetchedAt = new Map();
     const _seenClosureKeys = new Set();
     const _closureSemanticBuckets = new Map();
 
@@ -12184,7 +12182,7 @@ SF.modules.register(new SF.EventsListModule());
             const aHas = a.boxes.length > 0 ? 1 : 0;
             const bHas = b.boxes.length > 0 ? 1 : 0;
             if (aHas !== bHas) return bHas - aHas;
-            return (b.loadedAt || 0) - (a.loadedAt || 0);
+            return (b.sortOrderTs || b.loadedAt || 0) - (a.sortOrderTs || a.loadedAt || 0);
         });
         state.friendsData = list;
     }
@@ -12302,6 +12300,7 @@ SF.modules.register(new SF.EventsListModule());
             }
         }
 
+        const prevBoxesForOrder = prevEntry ? prevEntry.boxes : null;
         const entry = getOrCreateFriendEntry({
             ...friendMeta,
             uid: cUid,
@@ -12311,7 +12310,8 @@ SF.modules.register(new SF.EventsListModule());
         entry.isFetching = false;
         entry.needsFetch = false;
         entry.truckTime = Number(merged[0]?.truckTime || 0);
-        const listChanged = !areBoxListsEqual(entry.boxes, merged);
+        const listChanged = !areBoxListsEqual(prevBoxesForOrder, merged);
+        if (listChanged || !entry.sortOrderTs) entry.sortOrderTs = nowTs;
         entry.boxes = merged;
 
         rebuildFriendsArray();
@@ -12334,7 +12334,6 @@ SF.modules.register(new SF.EventsListModule());
                 state.friendsData = [];
                 state.farmCache.clear();
                 _recentlyHelped.clear();
-                _autoFetchedAt.clear();
                 _knownGuildNoticeSnapshot.clear();
                 invalidateStockMap();
             }
@@ -12517,7 +12516,6 @@ SF.modules.register(new SF.EventsListModule());
                         }
                     } else if (entry.boxes.filter(b => !b.isGuild).length === 0 && !entry.needsFetch) {
                         entry.needsFetch = true;
-                        changed = true;
                     }
                 }
             }
@@ -12645,9 +12643,6 @@ SF.modules.register(new SF.EventsListModule());
                         updateExistingBoxCounts({ skipCounters: false });
                     }
                 }
-                if (state.friendsData.some(f => f && f.needsFetch && !f.isFetching)) {
-                    autoLoadNeededFriendBoxes();
-                }
             } catch (e) {}
         });
     }
@@ -12687,8 +12682,7 @@ SF.modules.register(new SF.EventsListModule());
             if (entry) entry.needsFetch = true;
             rebuildFriendsArray();
             updateLiveCounters();
-            if (state.isOpen && state.activeTab !== 'log') renderList();
-            autoLoadNeededFriendBoxes([cOwner]);
+            if (state.isOpen && state.activeTab !== 'log' && entry && entry.boxes.length > 0) renderList();
 
             if (isNotificationsEnabled()) {
                 const nk = 'rtm_ask:' + cOwner;
@@ -12796,9 +12790,52 @@ SF.modules.register(new SF.EventsListModule());
         } catch (e) {}
     }
 
+    function applyQueuedShipOrderMutation(method, qData) {
+        if (!method || !qData) return false;
+        let touched = false;
+        if (method === 'finish_shiporder_story' && qData.friendid !== undefined && qData.index !== undefined) {
+            const cOwner = canonicalUid(qData.friendid);
+            const idx = Number(qData.index);
+            if (cOwner && !Number.isNaN(idx)) {
+                _recentlyHelped.set(`${cOwner}:${idx}`, Date.now());
+                const entry = state.friendsByUid.get(cOwner);
+                if (entry) {
+                    const prevLen = entry.boxes.length;
+                    entry.boxes = entry.boxes.filter(b => b.isGuild || Number(b.idx) !== idx);
+                    if (entry.boxes.length !== prevLen) touched = true;
+                }
+                touched = true;
+            }
+            scheduleInventorySync();
+        } else if (method === 'Guild/CarOrder/Help' && qData.noticeId !== undefined) {
+            const nid = Number(qData.noticeId);
+            const hl = uw.GF?.guildController?.model?.helpList;
+            if (Array.isArray(hl) && nid) {
+                const match = hl.find(h => h && Number(h.id) === nid);
+                if (match && Number(match.finish) !== 1) {
+                    match.finish = 1;
+                    touched = true;
+                }
+            }
+            for (const [cOwner, entry] of state.friendsByUid.entries()) {
+                const prevLen = entry.boxes.length;
+                entry.boxes = entry.boxes.filter(b => !(b.isGuild && Number(b.guildNoticeId) === nid));
+                if (entry.boxes.length !== prevLen) {
+                    _recentlyHelped.set(`${cOwner}:guild:${nid}`, Date.now());
+                    touched = true;
+                }
+            }
+            scheduleInventorySync();
+        }
+        return touched;
+    }
+
     function processS2CCommand(cmdStr, payload, req) {
         const u = String(cmdStr || '');
-        if (!u || !payload) return;
+        if (!u) return;
+        const isShipCmd = u.includes('shiporder') || u.includes('CarOrder');
+        if (!payload && !isShipCmd) return;
+        if (payload && extractServerFailure(payload)) return;
         if (INVENTORY_HTTP_RE.test(u)) scheduleInventorySync();
 
         if (u.includes('load_farm')) {
@@ -12831,12 +12868,15 @@ SF.modules.register(new SF.EventsListModule());
             return;
         }
 
-        if (u === (uw.HttpConst?.BATCH || 'execute_batch.save_data') && Array.isArray(payload.objects_to_update)) {
+        const batchUrl = uw.HttpConst?.BATCH || 'execute_batch.save_data';
+        if (u === batchUrl && payload && Array.isArray(payload.objects_to_update)) {
             const selfUid = canonicalUid(getSelfUid());
             let touched = false;
+            let invTouched = Boolean(payload.storage);
             for (let i = 0; i < payload.objects_to_update.length; i++) {
                 const item = payload.objects_to_update[i];
                 if (!item) continue;
+                if (item.storage) invTouched = true;
                 if (item.shiporders) {
                     if (selfUid) ingestClosedBoxesFromShipOrders(selfUid, { shiporders: item.shiporders });
                     touched = true;
@@ -12845,6 +12885,7 @@ SF.modules.register(new SF.EventsListModule());
                 if (nr && nr.channel) {
                     const ch = String(nr.channel);
                     const nrData = nr.data;
+                    if (nrData?.storage) invTouched = true;
                     if (ch.includes('CarOrder/HelpHistory')) {
                         ingestGuildHelpHistoryRecords(Array.isArray(nrData) ? nrData : nrData?.data);
                     } else if (ch.includes('CarOrder/NoticeList')) {
@@ -12861,19 +12902,34 @@ SF.modules.register(new SF.EventsListModule());
                     }
                 }
             }
+            if (Array.isArray(req?.queue)) {
+                for (let i = 0; i < req.queue.length; i++) {
+                    const q = req.queue[i];
+                    if (!q) continue;
+                    const m = String(q.method || '');
+                    if (!invTouched && m && INVENTORY_HTTP_RE.test(m)) invTouched = true;
+                    const itemObj = payload.objects_to_update[i];
+                    if (itemObj && extractServerFailure(itemObj)) continue;
+                    if (applyQueuedShipOrderMutation(m, q.data)) touched = true;
+                    else if (m.includes('shiporder') || m.includes('CarOrder')) touched = true;
+                }
+            }
             if (payload.shiporders) {
                 if (selfUid) ingestClosedBoxesFromShipOrders(selfUid, { shiporders: payload.shiporders });
                 touched = true;
             }
+            if (invTouched) scheduleInventorySync();
             if (touched) scheduleLiveMemorySync();
             return;
         }
 
-        if (u.includes('shiporder') || u.includes('CarOrder') || u.includes('Guild')) {
-            if (payload.shiporders || payload.data?.shiporders) {
+        if (isShipCmd || u.includes('Guild')) {
+            if (payload && (payload.shiporders || payload.data?.shiporders)) {
                 const selfUid = canonicalUid(getSelfUid());
                 if (selfUid) ingestClosedBoxesFromShipOrders(selfUid, payload.data || payload);
             }
+            if (req && u.includes('finish_shiporder_story')) applyQueuedShipOrderMutation('finish_shiporder_story', req);
+            else if (req && u.includes('CarOrder/Help')) applyQueuedShipOrderMutation('Guild/CarOrder/Help', req);
             scheduleLiveMemorySync();
         }
     }
@@ -12915,7 +12971,7 @@ SF.modules.register(new SF.EventsListModule());
             RM.prototype.listenClient = function (cbObj) {
                 try {
                     if (cbObj?._listeners && !cbObj._listeners.__cbWrapped) {
-                        cbObj._listeners.__cbWrapped = true;
+                        try { Object.defineProperty(cbObj._listeners, '__cbWrapped', { value: true, configurable: true }); } catch (e) {}
                         for (const k of Object.keys(cbObj._listeners)) {
                             const orig = cbObj._listeners[k];
                             if (typeof orig === 'function' && !orig.__cbWrappedFn) {
@@ -12951,7 +13007,7 @@ SF.modules.register(new SF.EventsListModule());
 
         const gcm = GCM?.getInstance?.() || GCM?.instance;
         if (gcm?._rtmCallBack?._listeners && !gcm._rtmCallBack._listeners.__cbWrapped) {
-            gcm._rtmCallBack._listeners.__cbWrapped = true;
+            try { Object.defineProperty(gcm._rtmCallBack._listeners, '__cbWrapped', { value: true, configurable: true }); } catch (e) {}
             for (const k of Object.keys(gcm._rtmCallBack._listeners)) {
                 const orig = gcm._rtmCallBack._listeners[k];
                 if (typeof orig === 'function' && !orig.__cbWrappedFn) {
@@ -12992,18 +13048,18 @@ SF.modules.register(new SF.EventsListModule());
         try {
             hookRtmAndGuildChat();
 
-            // 1. Native App.MessageCenter.dealMsg hook (fires synchronously after native listeners update models)
+            // 1. Native App.MessageCenter.dealMsg hook (snapshot vo before origDealMsg calls vo.dispose())
             const mc = uw.App?.MessageCenter;
             if (mc && typeof mc.dealMsg === 'function' && !mc.dealMsg.__cbDealMsgHooked) {
                 const origDealMsg = mc.dealMsg;
                 mc.dealMsg = function (vo) {
+                    const msgType = String(vo?.type || '');
+                    const param = Array.isArray(vo?.param) ? [...vo.param] : vo?.param;
                     const res = origDealMsg.apply(this, arguments);
                     try {
-                        const msgType = String(vo?.type || '');
-                        const param = vo?.param;
                         if (msgType === 'HTTP_SUCCESS' && Array.isArray(param)) {
                             processS2CCommand(param[0], param[1], param[2]);
-                        } else if (Array.isArray(param) && param[1]) {
+                        } else if (msgType && Array.isArray(param) && param[1]) {
                             processS2CCommand(msgType, param[1], param[2]);
                         }
                     } catch (e) {}
@@ -13312,6 +13368,9 @@ SF.modules.register(new SF.EventsListModule());
 
             state.__hooksBound = Boolean(
                 uw.App?.MessageCenter?.dealMsg?.__cbDealMsgHooked &&
+                uw.NetUtils?.request?.__cbReqHooked &&
+                uw.NetUtils?.netManager?.loadUrl?.__cbLoadHooked &&
+                uw.App?.NotificationCenter?.__cbNotifHooked &&
                 uw.LoginModel?.prototype?.__cbChangeSceneHooked &&
                 uw.FriendsModel?.prototype?.__cbFriendsHooked &&
                 uw.GuildModel?.prototype?.__cbHelpListHooked &&
@@ -13428,46 +13487,6 @@ SF.modules.register(new SF.EventsListModule());
         }
     }
 
-    async function autoLoadNeededFriendBoxes(targetUids) {
-        if (uw.GF?.loginModel?.isChangeSceneing) return;
-        if (typeof uw.NetUtils?.netManager?.loadUrl !== 'function') return;
-
-        const targetSet = Array.isArray(targetUids) && targetUids.length > 0
-            ? new Set(targetUids.map(u => canonicalUid(u)))
-            : null;
-        const now = Date.now();
-        const queue = [];
-
-        for (let i = 0; i < state.friendsData.length; i++) {
-            const f = state.friendsData[i];
-            if (!f?.uid || f.isFetching) continue;
-            const cUid = canonicalUid(f.uid);
-            if (!cUid || _inflightFarmFetches.has(cUid)) continue;
-            const forced = targetSet ? targetSet.has(cUid) : false;
-            if (!f.needsFetch && !forced) continue;
-            const lastTs = _autoFetchedAt.get(cUid) || 0;
-            if (!forced && (now - lastTs) < AUTO_FETCH_COOLDOWN_MS) continue;
-            _autoFetchedAt.set(cUid, now);
-            queue.push(f);
-        }
-        if (queue.length === 0) return;
-
-        const concurrency = Math.min(3, queue.length);
-        let cursor = 0;
-        const workers = [];
-        for (let w = 0; w < concurrency; w++) {
-            workers.push((async () => {
-                while (cursor < queue.length) {
-                    const nextFriend = queue[cursor++];
-                    if (nextFriend) await loadSingleFriendShipOrders(nextFriend, { silent: true });
-                }
-            })());
-        }
-        await Promise.allSettled(workers);
-        updateLiveCounters();
-        if (state.isOpen && state.activeTab !== 'log') renderList();
-    }
-
     async function refreshNativeFeeds(force = false) {
         if (_nativeFeedBusy) return false;
         const now = Date.now();
@@ -13527,7 +13546,6 @@ SF.modules.register(new SF.EventsListModule());
             if (tasks.length > 0) await Promise.allSettled(tasks);
             syncFromNativeMemory();
             if (state.isOpen && state.activeTab !== 'log') renderList();
-            autoLoadNeededFriendBoxes();
             return true;
         } catch (e) {
             return false;
@@ -13609,11 +13627,24 @@ SF.modules.register(new SF.EventsListModule());
             if (progressHost) {
                 progressHost.style.display = 'block';
                 if (!progressHost.querySelector('#CB_PROGRESS_BAR')) {
-                    progressHost.innerHTML =
-                        '<div class="cb-progress-wrap">' +
-                        '<div class="cb-progress-track"><div id="CB_PROGRESS_BAR" class="cb-progress-fill"></div><span id="CB_PROGRESS_PERCENT" class="cb-progress-pct">0%</span></div>' +
-                        '<div id="CB_PROGRESS_LABEL" class="cb-progress-lbl"></div>' +
-                        '</div>';
+                    const wrap = document.createElement('div');
+                    wrap.className = 'cb-progress-wrap';
+                    const track = document.createElement('div');
+                    track.className = 'cb-progress-track';
+                    const bar = document.createElement('div');
+                    bar.id = 'CB_PROGRESS_BAR';
+                    bar.className = 'cb-progress-fill';
+                    const pctEl = document.createElement('span');
+                    pctEl.id = 'CB_PROGRESS_PERCENT';
+                    pctEl.className = 'cb-progress-pct';
+                    pctEl.textContent = '0%';
+                    track.append(bar, pctEl);
+                    const lbl = document.createElement('div');
+                    lbl.id = 'CB_PROGRESS_LABEL';
+                    lbl.className = 'cb-progress-lbl';
+                    wrap.append(track, lbl);
+                    progressHost.textContent = '';
+                    progressHost.appendChild(wrap);
                 }
             }
 
@@ -14237,13 +14268,12 @@ SF.modules.register(new SF.EventsListModule());
                 z-index: 1000000;
                 text-align: center;
                 background: #0f172a;
-                width: min(460px, 95vw);
+                width: min(540px, 96vw);
                 max-height: 90vh;
                 height: 86vh;
-                border: 1px solid rgba(56, 189, 248, 0.35);
+                border: 1px solid rgba(56, 189, 248, 0.4);
                 border-radius: 14px;
                 padding: 10px 12px;
-                box-shadow: 0 10px 24px rgba(2, 6, 23, 0.7);
                 font-family: 'Alexandria', 'Cairo', 'Segoe UI', Tahoma, sans-serif;
                 color: #f8fafc;
                 display: flex;
@@ -14440,19 +14470,19 @@ SF.modules.register(new SF.EventsListModule());
             .cb-g-head {
                 display: flex;
                 align-items: center;
-                gap: 9px;
-                padding: 7px 10px;
+                gap: 11px;
+                padding: 9px 12px;
                 background: #111927;
-                border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-                min-height: 46px;
+                border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+                min-height: 62px;
             }
             .cb-avatar {
-                height: 34px;
-                width: 34px;
+                height: 46px;
+                width: 46px;
                 border-radius: 50%;
-                border: 2px solid rgba(56, 189, 248, 0.65);
+                border: 2px solid #38bdf8;
                 object-fit: cover;
-                flex: 0 0 34px;
+                flex: 0 0 46px;
                 background: #1e293b;
             }
             .cb-avatar-fallback {
@@ -14467,100 +14497,157 @@ SF.modules.register(new SF.EventsListModule());
                 text-transform: uppercase;
             }
             .cb-avatar-fallback.sm { width: 28px; height: 28px; font-size: 12px; }
-            .cb-avatar-fallback.md { width: 34px; height: 34px; font-size: 14px; border-width: 2px; }
+            .cb-avatar-fallback.md { width: 46px; height: 46px; font-size: 18px; border-width: 2px; border-color: #38bdf8; }
             .cb-g-name {
                 font-weight: 800;
-                color: #f1f5f9;
-                font-size: 13px;
+                color: #f8fafc;
+                font-size: 14px;
+                line-height: 1.3;
                 text-align: right;
-                flex: 1;
+                flex: 1 1 auto;
                 min-width: 0;
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
+                white-space: normal;
+                word-break: break-word;
+                overflow-wrap: anywhere;
             }
             .cb-g-count {
-                font-size: 10.5px;
+                font-size: 11px;
                 font-weight: 800;
                 color: #7dd3fc;
                 background: rgba(14, 165, 233, 0.18);
-                border: 1px solid rgba(56, 189, 248, 0.35);
+                border: 1px solid rgba(56, 189, 248, 0.4);
                 border-radius: 999px;
-                padding: 2px 8px;
+                padding: 3px 10px;
                 flex-shrink: 0;
-                direction: ltr;
+                white-space: nowrap;
             }
-            .cb-boxes { display: flex; flex-direction: column; }
+            .cb-g-count.has-ready {
+                color: #6ee7b7;
+                background: rgba(16, 185, 129, 0.2);
+                border-color: rgba(52, 211, 153, 0.5);
+            }
+            .cb-boxes {
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(142px, 1fr));
+                grid-auto-rows: 1fr;
+                align-items: stretch;
+                gap: 7px;
+                padding: 8px;
+            }
+            .cb-boxes.is-prompt-only {
+                grid-template-columns: minmax(0, 1fr);
+                grid-auto-rows: auto;
+            }
             .cb-row {
                 display: flex;
-                align-items: center;
-                justify-content: space-between;
-                padding: 7px 10px;
-                gap: 9px;
-                border-bottom: 1px solid rgba(148, 163, 184, 0.1);
-                min-height: 58px;
-                background: rgba(16, 185, 129, 0.1);
+                flex-direction: column;
+                align-items: stretch;
+                justify-content: flex-start;
+                padding: 8px;
+                gap: 6px;
+                border-radius: 10px;
+                border: 1px solid rgba(52, 211, 153, 0.4);
+                background: rgba(16, 185, 129, 0.11);
+                min-width: 0;
+                height: 100%;
             }
-            .cb-row:last-child { border-bottom: none; }
-            .cb-row.lack { background: rgba(15, 23, 42, 0.45); }
+            .cb-row.lack {
+                background: #0f172a;
+                border-color: rgba(148, 163, 184, 0.22);
+            }
             .cb-row.is-sending { pointer-events: none; opacity: 0.7; }
+            .cb-card-media {
+                position: relative;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+            }
             .cb-img-wrap {
-                width: 44px;
-                height: 44px;
-                flex: 0 0 44px;
+                width: 50px;
+                height: 50px;
+                flex: 0 0 50px;
                 border-radius: 10px;
                 background: #0b1220;
-                border: 1px solid rgba(148, 163, 184, 0.25);
-                padding: 3px;
+                border: 1px solid rgba(148, 163, 184, 0.28);
+                padding: 4px;
                 display: flex;
                 align-items: center;
                 justify-content: center;
             }
             .cb-img { width: 100%; height: 100%; object-fit: contain; display: block; }
-            .cb-info {
-                flex: 1 1 auto;
-                display: flex;
-                flex-direction: column;
-                align-items: flex-start;
-                text-align: right;
-                min-width: 0;
-                gap: 3px;
-            }
-            .cb-info .cb-title {
+            .cb-row .cb-title {
                 font-weight: 800;
-                font-size: 12.5px;
+                font-size: 11.5px;
+                line-height: 1.3;
                 cursor: pointer;
                 color: #f8fafc;
+                text-align: center;
                 width: 100%;
-                white-space: nowrap;
+                min-height: 2.6em;
+                display: -webkit-box;
+                -webkit-line-clamp: 2;
+                -webkit-box-orient: vertical;
                 overflow: hidden;
-                text-overflow: ellipsis;
             }
-            .cb-info .cb-title:hover { color: #38bdf8; }
-            .cb-qty-line { font-size: 10.5px; color: #94a3b8; }
-            .cb-qty-line b { color: #f1f5f9; }
+            .cb-row .cb-title:hover { color: #38bdf8; }
+            .cb-qty-line {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                flex-wrap: wrap;
+                gap: 4px;
+                font-size: 10.5px;
+            }
+            .cb-qty-chip {
+                display: inline-flex;
+                align-items: center;
+                gap: 2px;
+                padding: 2px 6px;
+                border-radius: 6px;
+                background: #0b1220;
+                border: 1px solid rgba(148, 163, 184, 0.22);
+                color: #cbd5e1;
+                font-weight: 700;
+            }
+            .cb-qty-req b { color: #fde68a; }
+            .cb-qty-have.is-ok { border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0; }
+            .cb-qty-have.is-ok b { color: #34d399; }
+            .cb-qty-have.is-lack { border-color: rgba(244, 63, 94, 0.4); color: #fecdd3; }
+            .cb-qty-have.is-lack b { color: #fb7185; }
             .cb-status {
                 display: inline-flex;
                 align-items: center;
+                justify-content: center;
+                align-self: center;
                 gap: 3px;
                 font-weight: 800;
                 font-size: 10px;
-                padding: 1.5px 7px;
+                padding: 2px 8px;
                 border-radius: 999px;
             }
             .cb-status-ok { color: #6ee7b7; background: rgba(16, 185, 129, 0.2); border: 1px solid rgba(52, 211, 153, 0.45); }
             .cb-status-err { color: #fda4af; background: rgba(244, 63, 94, 0.15); border: 1px solid rgba(244, 63, 94, 0.35); }
             .cb-guild-tag {
-                font-size: 9.5px;
+                position: absolute;
+                top: 0;
+                right: 0;
+                font-size: 9px;
                 font-weight: 800;
                 color: #7dd3fc;
-                background: rgba(14, 165, 233, 0.2);
-                border: 1px solid rgba(56, 189, 248, 0.4);
+                background: rgba(14, 165, 233, 0.22);
+                border: 1px solid rgba(56, 189, 248, 0.45);
                 border-radius: 6px;
                 padding: 1px 5px;
-                margin-right: 4px;
             }
-            .cb-actions { display: flex; gap: 4px; flex: 0 0 76px; flex-direction: column; min-width: 76px; }
+            .cb-actions {
+                margin-top: auto;
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 4px;
+                width: 100%;
+                padding-top: 2px;
+            }
+            .cb-actions .cbs-btn { width: 100%; padding: 5px 4px; font-size: 10.5px; }
             .cb-foot {
                 display: flex;
                 gap: 10px;
@@ -14688,7 +14775,7 @@ SF.modules.register(new SF.EventsListModule());
                 font-size: 13px;
                 color: #fff;
                 pointer-events: none;
-                box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+                border: 1px solid rgba(255, 255, 255, 0.22);
                 transition: opacity 0.24s ease;
             }
             .cb-toast-banner.is-success { background: #15803d; }
@@ -14718,8 +14805,7 @@ SF.modules.register(new SF.EventsListModule());
                 color: #f8fafc;
                 font-size: 11.5px;
                 background: #0f172a;
-                border: 1px solid rgba(148, 163, 184, 0.3);
-                box-shadow: 0 8px 20px rgba(2, 6, 23, 0.65);
+                border: 1px solid rgba(148, 163, 184, 0.35);
                 transition: opacity 0.2s ease;
             }
             .cb-top-pill.open { border-color: rgba(16, 185, 129, 0.65); }
@@ -14828,14 +14914,36 @@ SF.modules.register(new SF.EventsListModule());
                     const isEnough = latestHave >= qty;
                     rowEl.classList.toggle('lack', !isEnough);
                     setElText(rowEl.querySelector('.cb-have-val'), latestHave);
+                    const haveChip = rowEl.querySelector('.cb-qty-have');
+                    if (haveChip) {
+                        haveChip.classList.toggle('is-ok', isEnough);
+                        haveChip.classList.toggle('is-lack', !isEnough);
+                    }
                     const statusEl = rowEl.querySelector('.cb-status');
                     if (statusEl) {
-                        statusEl.className = 'cb-status ' + (isEnough ? 'cb-status-ok' : 'cb-status-err');
+                        const nextCls = 'cb-status ' + (isEnough ? 'cb-status-ok' : 'cb-status-err');
+                        if (statusEl.className !== nextCls) statusEl.className = nextCls;
                         setElText(statusEl, isEnough ? '✅ جاهز' : `❌ ينقصك: ${qty - latestHave}`);
                     }
                     const sendBtn = rowEl.querySelector('.btn-action-send');
                     if (sendBtn && !sendBtn.dataset.sending) sendBtn.disabled = !isEnough;
                 });
+            });
+            container.querySelectorAll('.cb-group').forEach(groupEl => {
+                if (groupEl.dataset.promptOnly === '1') return;
+                const rows = groupEl.querySelectorAll('.cb-row:not(.cb-fetch-prompt)');
+                const total = rows.length;
+                if (!total) return;
+                let ready = 0;
+                rows.forEach(r => { if (!r.classList.contains('lack')) ready++; });
+                const countEl = groupEl.querySelector('.cb-g-count');
+                if (countEl) {
+                    const txt = (ready > 0 && state.activeTab !== 'fillable')
+                        ? `${total} 📦 (${ready} جاهز)`
+                        : `${total} 📦`;
+                    setElText(countEl, txt);
+                    countEl.classList.toggle('has-ready', ready > 0);
+                }
             });
         } catch (e) {}
     }
@@ -14887,7 +14995,7 @@ SF.modules.register(new SF.EventsListModule());
     function toggleSize(modal) {
         const expanded = modal.dataset.expanded === 'true';
         modal.dataset.expanded = expanded ? 'false' : 'true';
-        modal.style.width = expanded ? 'min(460px, 95vw)' : 'min(620px, 98vw)';
+        modal.style.width = expanded ? 'min(540px, 96vw)' : 'min(760px, 98vw)';
         modal.style.height = expanded ? '86vh' : '92vh';
     }
 
@@ -15006,11 +15114,6 @@ SF.modules.register(new SF.EventsListModule());
             syncFromNativeMemory();
             updateExistingBoxCounts({ skipCounters: true, skipDom: true });
             renderList();
-            const schedule = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn => setTimeout(fn, 0));
-            schedule(() => {
-                if (!state.isOpen) return;
-                refreshNativeFeeds(false).then(() => autoLoadNeededFriendBoxes());
-            });
         }
     }
 
@@ -15029,13 +15132,22 @@ SF.modules.register(new SF.EventsListModule());
         return typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : setTimeout(fn, 0);
     }
 
+    function getBoxDomKey(friend, box) {
+        return `${friend.uid}:${box.isGuild ? 'g' : 'f'}:${box.idx}:${box.guildNoticeId || 0}`;
+    }
+
     function createBoxRowElement(friend, box) {
         const row = document.createElement('div');
         const isEnough = box.have >= box.qty;
-        row.className = 'cb-row' + (isEnough ? '' : ' lack');
-        row.dataset.key = `${friend.uid}:${box.isGuild ? 'g' : 'f'}:${box.idx}:${box.guildNoticeId || 0}`;
+        row.className = 'cb-row' + (isEnough ? '' : ' lack') + (box._isSending ? ' is-sending' : '');
+        row.dataset.key = getBoxDomKey(friend, box);
         row.dataset.itemId = String(box.id);
         row.dataset.qty = String(box.qty);
+        row._cbFriend = friend;
+        row._cbBox = box;
+
+        const media = document.createElement('div');
+        media.className = 'cb-card-media';
 
         const imgWrap = document.createElement('div');
         imgWrap.className = 'cb-img-wrap';
@@ -15044,41 +15156,49 @@ SF.modules.register(new SF.EventsListModule());
         img.alt = box.name || '';
         attachItemImage(img, box.id, box.name);
         imgWrap.appendChild(img);
-        row.appendChild(imgWrap);
+        media.appendChild(imgWrap);
 
-        const info = document.createElement('div');
-        info.className = 'cb-info';
+        const gTag = document.createElement('span');
+        gTag.className = 'cb-guild-tag';
+        gTag.textContent = 'اتحاد';
+        if (!box.isGuild) gTag.style.display = 'none';
+        media.appendChild(gTag);
+        row.appendChild(media);
 
         const title = document.createElement('span');
         title.className = 'cb-title';
         title.textContent = box.name || ('مادة #' + box.id);
         title.title = 'اضغط للبحث عن مكان التصنيع';
-        title.onclick = () => searchOrCopyItem(box.id, box.name);
-        if (box.isGuild) {
-            const gTag = document.createElement('span');
-            gTag.className = 'cb-guild-tag';
-            gTag.textContent = 'اتحاد';
-            title.prepend(gTag);
-        }
-        info.appendChild(title);
+        title.onclick = () => {
+            const b = row._cbBox;
+            if (b) searchOrCopyItem(b.id, b.name);
+        };
+        row.appendChild(title);
 
-        const qtyLine = document.createElement('span');
+        const qtyLine = document.createElement('div');
         qtyLine.className = 'cb-qty-line';
-        const reqLabel = document.createTextNode('المطلوب: ');
+
+        const reqChip = document.createElement('span');
+        reqChip.className = 'cb-qty-chip cb-qty-req';
         const reqB = document.createElement('b');
+        reqB.className = 'cb-req-val';
         reqB.textContent = String(box.qty);
-        const sep = document.createTextNode(' | لديك: ');
+        reqChip.append(document.createTextNode('مطلوب: '), reqB);
+
+        const haveChip = document.createElement('span');
+        haveChip.className = 'cb-qty-chip cb-qty-have ' + (isEnough ? 'is-ok' : 'is-lack');
         const haveB = document.createElement('b');
         haveB.className = 'cb-have-val';
         haveB.textContent = String(box.have);
-        qtyLine.append(reqLabel, reqB, sep, haveB);
-        info.appendChild(qtyLine);
+        haveChip.append(document.createTextNode('الحظيرة: '), haveB);
+
+        qtyLine.append(reqChip, haveChip);
+        row.appendChild(qtyLine);
 
         const status = document.createElement('span');
         status.className = 'cb-status ' + (isEnough ? 'cb-status-ok' : 'cb-status-err');
         status.textContent = isEnough ? '✅ جاهز' : `❌ ينقصك: ${box.qty - box.have}`;
-        info.appendChild(status);
-        row.appendChild(info);
+        row.appendChild(status);
 
         const actions = document.createElement('div');
         actions.className = 'cb-actions';
@@ -15086,48 +15206,139 @@ SF.modules.register(new SF.EventsListModule());
         const sendBtn = document.createElement('button');
         sendBtn.type = 'button';
         sendBtn.className = 'cbs-btn cb-btn-green cb-btn-md btn-action-send';
-        sendBtn.textContent = '🛻 ارسل';
+        sendBtn.textContent = box._isSending ? '⏳...' : '🛻 ارسل';
+        if (box._isSending) sendBtn.dataset.sending = '1';
         sendBtn.disabled = !isEnough || Boolean(box._isSending);
-        sendBtn.onclick = () => sendHelp(friend, box, sendBtn, row);
+        sendBtn.onclick = () => {
+            const f = row._cbFriend;
+            const b = row._cbBox;
+            if (f && b) sendHelp(f, b, sendBtn, row);
+        };
 
         const findBtn = document.createElement('button');
         findBtn.type = 'button';
-        findBtn.className = 'cbs-btn cb-btn-blue cb-btn-sm';
+        findBtn.className = 'cbs-btn cb-btn-blue cb-btn-sm btn-action-find';
         findBtn.textContent = '🔍 بحث';
-        findBtn.onclick = () => searchOrCopyItem(box.id, box.name);
+        findBtn.onclick = () => {
+            const b = row._cbBox;
+            if (b) searchOrCopyItem(b.id, b.name);
+        };
 
         actions.append(sendBtn, findBtn);
         row.appendChild(actions);
         return row;
     }
 
+    function patchBoxRowElement(row, friend, box) {
+        row._cbFriend = friend;
+        row._cbBox = box;
+        const isEnough = box.have >= box.qty;
+        row.classList.toggle('lack', !isEnough);
+        row.classList.toggle('is-sending', Boolean(box._isSending));
+
+        const idStr = String(box.id);
+        if (row.dataset.itemId !== idStr) {
+            row.dataset.itemId = idStr;
+            const img = row.querySelector('.cb-img');
+            if (img) {
+                img.alt = box.name || '';
+                attachItemImage(img, box.id, box.name);
+            }
+        }
+
+        const gTag = row.querySelector('.cb-guild-tag');
+        if (gTag) {
+            const nextDisp = box.isGuild ? '' : 'none';
+            if (gTag.style.display !== nextDisp) gTag.style.display = nextDisp;
+        }
+
+        setElText(row.querySelector('.cb-title'), box.name || ('مادة #' + box.id));
+
+        const qtyStr = String(box.qty);
+        if (row.dataset.qty !== qtyStr) {
+            row.dataset.qty = qtyStr;
+            setElText(row.querySelector('.cb-req-val'), qtyStr);
+        }
+        setElText(row.querySelector('.cb-have-val'), box.have);
+
+        const haveChip = row.querySelector('.cb-qty-have');
+        if (haveChip) {
+            haveChip.classList.toggle('is-ok', isEnough);
+            haveChip.classList.toggle('is-lack', !isEnough);
+        }
+
+        const status = row.querySelector('.cb-status');
+        if (status) {
+            const nextCls = 'cb-status ' + (isEnough ? 'cb-status-ok' : 'cb-status-err');
+            if (status.className !== nextCls) status.className = nextCls;
+            setElText(status, isEnough ? '✅ جاهز' : `❌ ينقصك: ${box.qty - box.have}`);
+        }
+
+        const sendBtn = row.querySelector('.btn-action-send');
+        if (sendBtn) {
+            const shouldDisable = !isEnough || Boolean(box._isSending);
+            if (sendBtn.disabled !== shouldDisable) sendBtn.disabled = shouldDisable;
+            if (box._isSending) {
+                sendBtn.dataset.sending = '1';
+                setElText(sendBtn, '⏳...');
+            } else {
+                if (sendBtn.dataset.sending) delete sendBtn.dataset.sending;
+                setElText(sendBtn, '🛻 ارسل');
+            }
+        }
+    }
+
     function createFetchPromptRowElement(friend) {
         const row = document.createElement('div');
         row.className = 'cb-row cb-fetch-prompt';
+        row.dataset.key = 'fetch-prompt';
+        row._cbFriend = friend;
         const span = document.createElement('span');
         span.className = 'cb-fetch-prompt-text';
         span.textContent = friend.isFetching ? '⏳ جارٍ تحميل صناديق الشاحنة...' : '📦 اضغط لتحميل صناديق الشاحنة';
         row.appendChild(span);
-        row.onclick = () => loadSingleFriendShipOrders(friend);
+        row.onclick = () => {
+            if (row._cbFriend) loadSingleFriendShipOrders(row._cbFriend);
+        };
         return row;
+    }
+
+    function patchFetchPromptRowElement(row, friend) {
+        row._cbFriend = friend;
+        setElText(
+            row.querySelector('.cb-fetch-prompt-text'),
+            friend.isFetching ? '⏳ جارٍ تحميل صناديق الشاحنة...' : '📦 اضغط لتحميل صناديق الشاحنة'
+        );
+    }
+
+    function formatGroupCountBadge(visibleBoxes, isPromptOnly) {
+        if (isPromptOnly) return { text: '🛻 طلب', hasReady: false };
+        let ready = 0;
+        for (let i = 0; i < visibleBoxes.length; i++) {
+            if (visibleBoxes[i].have >= visibleBoxes[i].qty) ready++;
+        }
+        const text = (ready > 0 && state.activeTab !== 'fillable')
+            ? `${visibleBoxes.length} 📦 (${ready} جاهز)`
+            : `${visibleBoxes.length} 📦`;
+        return { text, hasReady: ready > 0 };
     }
 
     function createFriendGroupElement(friend, visibleBoxes, displayName) {
         const group = document.createElement('div');
         group.className = 'cb-group';
         group.dataset.uid = String(friend.uid);
+        group._cbFriend = friend;
+
+        group.dataset.promptOnly = '0';
 
         const head = document.createElement('div');
         head.className = 'cb-g-head';
-        const isPromptOnly = Boolean(friend.needsFetch && friend.boxes.length === 0);
-        if (isPromptOnly) {
-            head.style.cursor = 'pointer';
-            head.onclick = () => loadSingleFriendShipOrders(friend);
-        }
 
         const av = document.createElement('img');
         av.className = 'cb-avatar';
         av.alt = displayName;
+        av.dataset.avatarUid = String(friend.uid);
+        av.dataset.avatarName = displayName;
         head.appendChild(av);
         attachPlayerAvatar(av, friend, displayName);
 
@@ -15136,23 +15347,84 @@ SF.modules.register(new SF.EventsListModule());
         nameEl.textContent = displayName;
         head.appendChild(nameEl);
 
+        const badgeInfo = formatGroupCountBadge(visibleBoxes, false);
         const countEl = document.createElement('span');
-        countEl.className = 'cb-g-count';
-        countEl.textContent = isPromptOnly ? '🛻 طلب' : `${visibleBoxes.length} 📦`;
+        countEl.className = 'cb-g-count' + (badgeInfo.hasReady ? ' has-ready' : '');
+        countEl.textContent = badgeInfo.text;
         head.appendChild(countEl);
         group.appendChild(head);
 
         const boxesDiv = document.createElement('div');
         boxesDiv.className = 'cb-boxes';
-        if (isPromptOnly) {
-            boxesDiv.appendChild(createFetchPromptRowElement(friend));
-        } else {
-            for (let i = 0; i < visibleBoxes.length; i++) {
-                boxesDiv.appendChild(createBoxRowElement(friend, visibleBoxes[i]));
-            }
+        for (let i = 0; i < visibleBoxes.length; i++) {
+            boxesDiv.appendChild(createBoxRowElement(friend, visibleBoxes[i]));
         }
         group.appendChild(boxesDiv);
         return group;
+    }
+
+    function patchFriendGroupElement(group, friend, visibleBoxes, displayName) {
+        group._cbFriend = friend;
+        const head = group.querySelector('.cb-g-head');
+        if (head && group.dataset.promptOnly === '1') {
+            group.dataset.promptOnly = '0';
+            head.style.cursor = '';
+            head.onclick = null;
+        }
+
+        const av = head?.querySelector('.cb-avatar');
+        if (av) {
+            const needAvatarCheck =
+                av.dataset.avatarUid !== String(friend.uid) ||
+                av.dataset.avatarName !== displayName ||
+                (!av.dataset.avatarUrl && !av.dataset.avatarPending && getPlayerAvatarCandidates(friend).length > 0);
+            if (needAvatarCheck) {
+                av.alt = displayName;
+                av.dataset.avatarUid = String(friend.uid);
+                av.dataset.avatarName = displayName;
+                attachPlayerAvatar(av, friend, displayName);
+            }
+        }
+
+        setElText(head?.querySelector('.cb-g-name'), displayName);
+
+        const countEl = head?.querySelector('.cb-g-count');
+        if (countEl) {
+            const badgeInfo = formatGroupCountBadge(visibleBoxes, false);
+            setElText(countEl, badgeInfo.text);
+            countEl.classList.toggle('has-ready', badgeInfo.hasReady);
+        }
+
+        const boxesDiv = group.querySelector('.cb-boxes');
+        if (!boxesDiv) return;
+        boxesDiv.classList.remove('is-prompt-only');
+
+        const desired = visibleBoxes.map(b => ({ key: getBoxDomKey(friend, b), box: b }));
+
+        const desiredKeys = new Set(desired.map(d => d.key));
+        const existingMap = new Map();
+        const children = Array.from(boxesDiv.children);
+        for (let i = 0; i < children.length; i++) {
+            const ch = children[i];
+            const k = ch.dataset?.key;
+            if (!k || !desiredKeys.has(k)) {
+                ch.remove();
+            } else {
+                existingMap.set(k, ch);
+            }
+        }
+
+        for (let i = 0; i < desired.length; i++) {
+            const item = desired[i];
+            let rowEl = existingMap.get(item.key);
+            if (rowEl) {
+                patchBoxRowElement(rowEl, friend, item.box);
+            } else {
+                rowEl = createBoxRowElement(friend, item.box);
+            }
+            const curAt = boxesDiv.children[i] || null;
+            if (curAt !== rowEl) boxesDiv.insertBefore(rowEl, curAt);
+        }
     }
 
     function createClosureLogCardElement(entry, resolvedHelper, resolvedOwner) {
@@ -15307,6 +15579,7 @@ SF.modules.register(new SF.EventsListModule());
         const token = ++_renderToken;
         resolveClosureLogPlaceholders();
 
+        const prevScrollTop = container.scrollTop;
         const q = state.searchQuery;
         const items = q
             ? state.closureLog.filter(e =>
@@ -15316,30 +15589,90 @@ SF.modules.register(new SF.EventsListModule());
             )
             : state.closureLog;
 
-        const frag = document.createDocumentFragment();
-        frag.appendChild(createLogToolbarElement(items.length));
+        // Clear non-log elements (e.g. .cb-group, list-empty) without wiping existing log cards
+        const existingMap = new Map();
+        let toolbar = null;
+        let emptyEl = null;
+        const children = Array.from(container.children);
+        for (let i = 0; i < children.length; i++) {
+            const ch = children[i];
+            const k = ch.dataset?.key;
+            if (k === 'log-toolbar') {
+                toolbar = ch;
+            } else if (k === 'log-empty') {
+                emptyEl = ch;
+            } else if (k && k.startsWith('log:') && ch.classList.contains('cb-log-item')) {
+                existingMap.set(k, ch);
+            } else {
+                ch.remove();
+            }
+        }
+
+        if (!toolbar) {
+            toolbar = createLogToolbarElement(items.length);
+            container.insertBefore(toolbar, container.firstChild);
+        } else {
+            setElText(toolbar.querySelector('.cb-log-total'), `📜 إجمالي الإغلاقات المسجلة: ${items.length}`);
+            if (container.firstChild !== toolbar) container.insertBefore(toolbar, container.firstChild);
+        }
 
         if (items.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'cb-empty-msg';
-            empty.dataset.key = 'log-empty';
-            empty.textContent = q
+            existingMap.forEach(el => el.remove());
+            const msg = q
                 ? '🔍 لا توجد إغلاقات مطابقة للبحث في السجل.'
                 : '📜 لا توجد إغلاقات مسجلة بعد — سيتم تسجيل أي صندوق يُغلق لحظياً هنا.';
-            frag.appendChild(empty);
-            container.textContent = '';
-            container.appendChild(frag);
+            if (!emptyEl) {
+                emptyEl = document.createElement('div');
+                emptyEl.className = 'cb-empty-msg';
+                emptyEl.dataset.key = 'log-empty';
+                container.appendChild(emptyEl);
+            }
+            setElText(emptyEl, msg);
+            return;
+        }
+        if (emptyEl) emptyEl.remove();
+
+        const wantedKeys = new Set();
+        for (let i = 0; i < items.length; i++) wantedKeys.add(`log:${items[i].id}`);
+        existingMap.forEach((el, k) => {
+            if (!wantedKeys.has(k)) {
+                el.remove();
+                existingMap.delete(k);
+            }
+        });
+
+        const patchLogCard = (card, e, hName, oName) => {
+            setElText(card.querySelector('.cb-log-helper'), hName);
+            setElText(card.querySelector('.cb-log-owner'), oName);
+        };
+
+        // Incremental keyed reconcile when log cards already exist; chunked initial fill when empty
+        if (existingMap.size > 0) {
+            for (let i = 0; i < items.length; i++) {
+                const e = items[i];
+                const k = `log:${e.id}`;
+                const hName = !isPlaceholderName(e.helperName) ? e.helperName : resolvePlayerName(e.helperUid);
+                const oName = !isPlaceholderName(e.ownerName) ? e.ownerName : resolvePlayerName(e.ownerUid);
+                let card = existingMap.get(k);
+                if (card) patchLogCard(card, e, hName, oName);
+                else card = createClosureLogCardElement(e, hName, oName);
+                const curAt = container.children[i + 1] || null;
+                if (curAt !== card) container.insertBefore(card, curAt);
+            }
+            if (prevScrollTop > 0 && container.scrollTop !== prevScrollTop) {
+                container.scrollTop = prevScrollTop;
+            }
             return;
         }
 
         const firstEnd = Math.min(CHUNK_LIMIT, items.length);
+        const frag = document.createDocumentFragment();
         for (let i = 0; i < firstEnd; i++) {
             const e = items[i];
             const hName = !isPlaceholderName(e.helperName) ? e.helperName : resolvePlayerName(e.helperUid);
             const oName = !isPlaceholderName(e.ownerName) ? e.ownerName : resolvePlayerName(e.ownerUid);
             frag.appendChild(createClosureLogCardElement(e, hName, oName));
         }
-        container.textContent = '';
         container.appendChild(frag);
 
         if (firstEnd < items.length) {
@@ -15393,42 +15726,90 @@ SF.modules.register(new SF.EventsListModule());
             return;
         }
 
+        const prevScrollTop = container.scrollTop;
         const q = state.searchQuery;
         const visibleGroups = [];
         for (let i = 0; i < state.friendsData.length; i++) {
             const f = state.friendsData[i];
             if (!f) continue;
             const displayName = !isPlaceholderName(f.name) ? f.name : resolvePlayerName(f.uid);
-            if (f.needsFetch && f.boxes.length === 0) {
-                if (state.activeTab !== 'fillable' && (!q || displayName.toLowerCase().includes(q))) {
-                    visibleGroups.push({ friend: f, displayName, visibleBoxes: [] });
-                }
-                continue;
-            }
+            if (!f.boxes || f.boxes.length === 0) continue;
             const visibleBoxes = getVisibleBoxesForFriend(f, displayName, q);
             if (visibleBoxes.length > 0) {
                 visibleGroups.push({ friend: f, displayName, visibleBoxes });
             }
         }
 
+        // Index existing .cb-group elements & clear foreign nodes (log items, old empty msg)
+        const existingGroupMap = new Map();
+        let emptyEl = null;
+        const children = Array.from(container.children);
+        for (let i = 0; i < children.length; i++) {
+            const ch = children[i];
+            if (ch.classList.contains('cb-group') && ch.dataset.uid) {
+                existingGroupMap.set(ch.dataset.uid, ch);
+            } else if (ch.dataset?.key === 'list-empty') {
+                emptyEl = ch;
+            } else {
+                ch.remove();
+            }
+        }
+
         if (visibleGroups.length === 0) {
+            existingGroupMap.forEach(el => el.remove());
             const fm = uw.GF?.friendsController?.model || uw.GF?.friendsModel;
             const helpCount = Array.isArray(fm?.allNeighbors)
                 ? fm.allNeighbors.filter(u => u && Number(u.shiporder_help || 0) >= 1).length
                 : 0;
-            const empty = document.createElement('div');
-            empty.className = 'cb-empty-msg';
-            empty.textContent = state.activeTab === 'fillable'
+            const msg = state.activeTab === 'fillable'
                 ? '🔍 لا توجد صناديق يطلبها أصدقاؤك تملك كميتها كاملة في الحظيرة حالياً.'
                 : (helpCount > 0
-                    ? `لا توجد صناديق محملة حالياً — يوجد ${helpCount} جار يطلبون مساعدة (اضغط "🔄" للتحديث).`
+                    ? `لا توجد صناديق محملة حالياً — يوجد ${helpCount} جار يطلبون مساعدة (اضغط "🔍 بحث عن الصناديق").`
                     : 'لا توجد طلبات مساعدة مفتوحة لدى الأصدقاء حالياً.');
-            container.textContent = '';
-            container.appendChild(empty);
+            if (!emptyEl) {
+                emptyEl = document.createElement('div');
+                emptyEl.className = 'cb-empty-msg';
+                emptyEl.dataset.key = 'list-empty';
+                container.appendChild(emptyEl);
+            }
+            setElText(emptyEl, msg);
+            return;
+        }
+        if (emptyEl) emptyEl.remove();
+
+        // Incremental Keyed DOM Diffing & Patching when groups are already mounted (zero flicker & scroll lock)
+        if (existingGroupMap.size > 0) {
+            const wantedUids = new Set();
+            for (let i = 0; i < visibleGroups.length; i++) {
+                wantedUids.add(String(visibleGroups[i].friend.uid));
+            }
+            existingGroupMap.forEach((el, uid) => {
+                if (!wantedUids.has(uid)) {
+                    el.remove();
+                    existingGroupMap.delete(uid);
+                }
+            });
+
+            for (let i = 0; i < visibleGroups.length; i++) {
+                const g = visibleGroups[i];
+                const uid = String(g.friend.uid);
+                let groupEl = existingGroupMap.get(uid);
+                if (groupEl) {
+                    patchFriendGroupElement(groupEl, g.friend, g.visibleBoxes, g.displayName);
+                } else {
+                    groupEl = createFriendGroupElement(g.friend, g.visibleBoxes, g.displayName);
+                }
+                const curAt = container.children[i] || null;
+                if (curAt !== groupEl) container.insertBefore(groupEl, curAt);
+            }
+
+            if (prevScrollTop > 0 && container.scrollTop !== prevScrollTop) {
+                container.scrollTop = prevScrollTop;
+            }
             return;
         }
 
-        // Chunked DocumentFragment rendering (<= 20 crates per animation frame)
+        // Initial cold render: Chunked DocumentFragment (<= 20 crates per animation frame)
         let cursor = 0;
         const buildChunk = () => {
             const frag = document.createDocumentFragment();
@@ -15444,7 +15825,6 @@ SF.modules.register(new SF.EventsListModule());
             return frag;
         };
 
-        container.textContent = '';
         container.appendChild(buildChunk());
 
         if (cursor < visibleGroups.length) {
@@ -15545,6 +15925,7 @@ SF.modules.register(new SF.EventsListModule());
     }
 })();
 // === END FRIEND TRUCK HELPER MODULE ===
+
 
 // --- File: features/GrandSpinAutoModule.js ---
 window.SF = window.SF || {};
@@ -22389,6 +22770,7 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
 
     invalidateOwnership() {
         this._sceneDirty = true;
+        this._placementEpoch = (this._placementEpoch || 0) + 1;
     }
 
     _ensureOwnershipIndex(force = false) {
@@ -22464,7 +22846,7 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
                 }
             }
             if (Array.isArray(obj.objects_to_update) && obj.objects_to_update.length > 0) {
-                this._sceneDirty = true;
+                this.invalidateOwnership();
             }
         }
     }
@@ -22554,12 +22936,13 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
         ].filter(n => n > 0));
 
         const houseContainerIds = new Set([
+            201555, 213311, 214246, 244038, 202872, 206460, 203019, 247236,
             ...(Array.isArray(uw.CircleOfAnimals?.animalHouseIDs) ? uw.CircleOfAnimals.animalHouseIDs : []),
             ...(Array.isArray(uw.BirdHouse?.birdHouseIDs) ? uw.BirdHouse.birdHouseIDs : []),
-            ...(Array.isArray(uw.CircleOfMachines?.machineHouseIDs) ? uw.CircleOfMachines.machineHouseIDs : [202872]),
-            ...(Array.isArray(uw.CircleOfCollects?.collectsHouseIDs) ? uw.CircleOfCollects.collectsHouseIDs : [206460]),
+            ...(Array.isArray(uw.CircleOfMachines?.machineHouseIDs) ? uw.CircleOfMachines.machineHouseIDs : []),
+            ...(Array.isArray(uw.CircleOfCollects?.collectsHouseIDs) ? uw.CircleOfCollects.collectsHouseIDs : []),
             ...(Array.isArray(uw.BeeHouse?.beeHouseIDs) ? uw.BeeHouse.beeHouseIDs : []),
-            ...(Array.isArray(uw.TreeHaven?.treeHavenIds) ? uw.TreeHaven.treeHavenIds : [247236])
+            ...(Array.isArray(uw.TreeHaven?.treeHavenIds) ? uw.TreeHaven.treeHavenIds : [])
         ].map(Number).filter(n => n > 0));
 
         // 1. All Scene Maps (live AppData.map for current scene + allSceneMap for other scenes)
@@ -23109,7 +23492,7 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
                 if (payload?.data) this._applyNetworkDelta(payload.data);
                 const url = String(payload?.url || '');
                 if (/buy_?item|build|place|move_?item|sell_?item|storehouse|warehouse|house_?in|house_?out|expand|unlock_?scene|upgrade_?building/i.test(url)) {
-                    this._sceneDirty = true;
+                    this.invalidateOwnership();
                 }
                 if (!this._hooksBound || !this._notifBound || !this._loginHooksBound) tryBind();
             });
@@ -23124,7 +23507,7 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
                 }
                 const url = String(payload?.url || '');
                 if (/buy_?item|build|place|move_?item|sell_?item|storehouse|warehouse|house_?in|house_?out|expand|unlock_?scene|upgrade_?building/i.test(url)) {
-                    this._sceneDirty = true;
+                    this.invalidateOwnership();
                 }
                 if (!this._hooksBound || !this._notifBound || !this._loginHooksBound) tryBind();
             });
@@ -23359,6 +23742,63 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
                 self._decorateSpecialView(inst, clsName);
             });
         }
+
+        // 6. Native InfoModel unified multi-producer & current-farm priority hooks
+        runHook('im:dealGoToParam', 'InfoModel', 'dealGoToParam', '__sfOwnInfoGoTo', (inst, args) => {
+            if (self._inResolveProducers || !Array.isArray(args?.[0])) return;
+            self._enhanceInfoGoToParams(inst, args[0]);
+        });
+        try {
+            const InfoModelCls = getDef('InfoModel');
+            const imProto = InfoModelCls?.prototype;
+            if (!imProto) pendingHooks++;
+            if (imProto && !imProto.__sfOwnInfoOverrideHooked) {
+                imProto.__sfOwnInfoOverrideHooked = true;
+                const origGetAllMachines = imProto.getAllMachines;
+                if (typeof origGetAllMachines === 'function') {
+                    imProto.getAllMachines = function(itemCfg, doSort) {
+                        const res = origGetAllMachines.call(this, itemCfg, false);
+                        if (!self._inResolveProducers && itemCfg?.id && Array.isArray(res)) {
+                            try { self._enrichInfoMachinesList(this, itemCfg, res, doSort !== false); } catch (e) {}
+                        } else if (doSort !== false && typeof this.sortMachine === 'function' && Array.isArray(res)) {
+                            try { this.sortMachine(res); } catch (e) {}
+                        }
+                        return res;
+                    };
+                }
+                const origGetBestProducer = imProto.getBestProducer;
+                if (typeof origGetBestProducer === 'function') {
+                    imProto.getBestProducer = function(itemCfg) {
+                        try {
+                            if (!self._inResolveProducers && itemCfg?.id) {
+                                const resolved = self.resolveProducersForItem(itemCfg.id, itemCfg);
+                                const top = resolved?.producers?.[0];
+                                if (top && top.sortPrio < 40 && top.cfg) return top.cfg;
+                            }
+                        } catch (e) {}
+                        return origGetBestProducer.call(this, itemCfg);
+                    };
+                }
+                const origGetHasQuality = imProto.getHasQualityIndex;
+                if (typeof origGetHasQuality === 'function') {
+                    imProto.getHasQualityIndex = function(machineCfg) {
+                        try {
+                            const params = machineCfg?.id ? this.gotoParam?.[machineCfg.id] : null;
+                            if (Array.isArray(params) && params.length > 0) {
+                                let minP = 9999;
+                                for (const p of params) {
+                                    if (p && p.type !== uw.InfoGoToType?.NoJump && Number(p.priority) < minP) {
+                                        minP = Number(p.priority);
+                                    }
+                                }
+                                if (minP < 9999) return minP;
+                            }
+                        } catch (e) {}
+                        return origGetHasQuality.call(this, machineCfg);
+                    };
+                }
+            }
+        } catch (e) {}
 
         this._pendingHookCheckCount = pendingHooks;
         this._hooksBound = hookedAnyCore;
@@ -24129,13 +24569,78 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
     // Precision Produced-Item vs Producing Tree / Code / Machine Resolver
     // =========================================================================
 
-    _ensureProductProducerIndex() {
-        if (this._productProducerIndex) return this._productProducerIndex;
+    _getCraftRecipeBuildingsMap() {
+        if (this._craftBuildingsByProduct) return this._craftBuildingsByProduct;
         const uw = this._uw();
         const Config = uw.Config;
+        const map = new Map();
+        if (!Config) {
+            this._craftBuildingsByProduct = map;
+            return map;
+        }
+        const addCraft = (prodIdRaw, bIdRaw) => {
+            const pid = Number(prodIdRaw);
+            const bid = Number(bIdRaw);
+            if (!pid || !bid || pid === bid) return;
+            let arr = map.get(pid);
+            if (!arr) {
+                arr = [];
+                map.set(pid, arr);
+            }
+            if (!arr.includes(bid)) arr.push(bid);
+        };
+        const craftDefs = [
+            [Config.CookBook, 200992],
+            [Config.WorkShop, 201154],
+            [Config.BeautyShop, 201467],
+            [Config.NewBeautyShop, 201610],
+            [Config.FloralArtShop, 203572],
+            [Config.WaterShop, 204184],
+            [Config.DollShop?.data, 205391],
+            [Config.HobbyShop, 205333],
+            [Config.SantaWorkShop, 204554],
+            [Config.CandyShop?.craft?.items, 212002],
+            [Config.RefreshmentBar?.craft?.items, 208369],
+            [Config.AquaEcoSculptureShop?.items, 209390],
+            [Config.AnimalWorkShop, 371080]
+        ];
+        for (const [tbl, bId] of craftDefs) {
+            if (!tbl || typeof tbl !== 'object') continue;
+            for (const rk in tbl) {
+                const rec = tbl[rk];
+                if (rec?.product) addCraft(rec.product, bId);
+            }
+        }
+        if (Config.Craftbuilding && typeof Config.Craftbuilding === 'object') {
+            const typeToBuilding = new Map();
+            if (Config.Store) {
+                for (const k in Config.Store) {
+                    const st = Config.Store[k];
+                    if (st?.type === 'buildings' && st.crafttype) {
+                        typeToBuilding.set(String(st.crafttype), Number(st.id || k));
+                    }
+                }
+            }
+            for (const rk in Config.Craftbuilding) {
+                const rec = Config.Craftbuilding[rk];
+                if (!rec?.product) continue;
+                const prodCfg = Config.Store_GetItemData?.(Number(rec.product));
+                const bId = Number(prodCfg?.producer || typeToBuilding.get(String(rec.type || '')) || 0);
+                if (bId > 0) addCraft(rec.product, bId);
+            }
+        }
+        this._craftBuildingsByProduct = map;
+        return map;
+    }
+
+    _ensureProductProducerIndex() {
+        const uw = this._uw();
+        const Config = uw.Config;
+        if (this._productProducerIndex && this._productProducerIndex.size > 0 && Config?.isInit) {
+            return this._productProducerIndex;
+        }
         const idx = new Map();
-        if (!Config || !Config.Store) {
-            this._productProducerIndex = idx;
+        if (!Config || !Config.Store || Object.keys(Config.Store).length === 0) {
             return idx;
         }
 
@@ -24160,15 +24665,406 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
                 const prods = Array.isArray(st.product) ? st.product : [st.product];
                 for (const p of prods) addProducer(p, stId);
             }
+            if (st.multi_product && typeof st.multi_product === 'object') {
+                for (const p of Object.values(st.multi_product)) addProducer(p, stId);
+            }
+            if (Array.isArray(st.multi_level_tree)) {
+                for (const lv of st.multi_level_tree) addProducer(lv?.product, stId);
+            }
             if (st.type === 'products' && st.producer) {
                 addProducer(stId, st.producer);
             }
+            if (st.kind === 'Multicollectbuilding' && st.multicollectbuilding_key && Config.MultiCollectBuilding) {
+                const mcb = Config.MultiCollectBuilding[st.multicollectbuilding_key];
+                if (mcb?.item_list && typeof mcb.item_list === 'object') {
+                    for (const mk in mcb.item_list) {
+                        addProducer(mcb.item_list[mk]?.id, stId);
+                    }
+                }
+            }
+            if (st.kind === 'DropFixItemDecorations' && st.drop_item_id) {
+                addProducer(st.drop_item_id, stId);
+            }
+            if (st.kind === 'DropDecorationsByKind' || (st.collect_mode && st.dropDecorationsVersion === 'A')) {
+                const out = [];
+                if (st.dropDecorationsVersion === 'B' && st.rewards && typeof st.rewards === 'object') {
+                    for (const rk in st.rewards) this._parseIdQtyList(st.rewards[rk], out);
+                } else {
+                    if (st.RewardA) this._parseIdQtyList(st.RewardA, out);
+                    if (st.RewardB) this._parseIdQtyList(st.RewardB, out);
+                    if (Array.isArray(st.odds)) {
+                        for (const ok of st.odds) {
+                            if (st[`Reward${ok}`]) this._parseIdQtyList(st[`Reward${ok}`], out);
+                        }
+                    }
+                }
+                for (const it of out) addProducer(it.id, stId);
+            }
+            if (Array.isArray(st.fishtoolArr)) {
+                for (const fid of st.fishtoolArr) addProducer(fid, stId);
+            }
         }
-        this._productProducerIndex = idx;
+
+        const craftMap = this._getCraftRecipeBuildingsMap();
+        for (const [pid, bIds] of craftMap.entries()) {
+            for (const bid of bIds) addProducer(pid, bid);
+        }
+
+        if (idx.size > 0 && Config?.isInit) {
+            this._productProducerIndex = idx;
+        }
         return idx;
     }
 
-    resolveProducersForItem(itemId, itemData = null) {
+    _producerOutputsItem(cfg, itemId) {
+        if (!cfg || !itemId) return false;
+        const target = Number(itemId);
+        const uw = this._uw();
+        const hasExplicitOutput = Boolean(
+            cfg.product || cfg.multi_product || cfg.multi_level_tree ||
+            cfg.drop_item_id || cfg.multicollectbuilding_key ||
+            cfg.RewardA || cfg.RewardB || cfg.rewards || cfg.fishtoolArr
+        );
+        if (!hasExplicitOutput) return true;
+        if (cfg.product) {
+            const prods = Array.isArray(cfg.product) ? cfg.product : [cfg.product];
+            if (prods.some(p => Number(p) === target)) return true;
+        }
+        if (cfg.multi_product && typeof cfg.multi_product === 'object') {
+            if (Object.values(cfg.multi_product).some(p => Number(p) === target)) return true;
+        }
+        if (Array.isArray(cfg.multi_level_tree)) {
+            if (cfg.multi_level_tree.some(lv => Number(lv?.product) === target)) return true;
+        }
+        if (Number(cfg.drop_item_id || 0) === target) return true;
+        if (cfg.kind === 'Multicollectbuilding' && cfg.multicollectbuilding_key && uw.Config?.MultiCollectBuilding) {
+            const mcb = uw.Config.MultiCollectBuilding[cfg.multicollectbuilding_key];
+            if (mcb?.item_list && typeof mcb.item_list === 'object') {
+                if (Object.values(mcb.item_list).some(it => Number(it?.id) === target)) return true;
+            }
+        }
+        if (Array.isArray(cfg.fishtoolArr) && cfg.fishtoolArr.some(fid => Number(fid) === target)) return true;
+        if (cfg.kind === 'DropDecorationsByKind' || (cfg.collect_mode && cfg.dropDecorationsVersion === 'A')) {
+            const out = [];
+            if (cfg.dropDecorationsVersion === 'B' && cfg.rewards && typeof cfg.rewards === 'object') {
+                for (const rk in cfg.rewards) this._parseIdQtyList(cfg.rewards[rk], out);
+            } else {
+                if (cfg.RewardA) this._parseIdQtyList(cfg.RewardA, out);
+                if (cfg.RewardB) this._parseIdQtyList(cfg.RewardB, out);
+                if (Array.isArray(cfg.odds)) {
+                    for (const ok of cfg.odds) {
+                        if (cfg[`Reward${ok}`]) this._parseIdQtyList(cfg[`Reward${ok}`], out);
+                    }
+                }
+            }
+            if (out.some(it => Number(it?.id) === target)) return true;
+        }
+        return false;
+    }
+
+    _expandWithMakerSiblings(seedIds, targetProductId = 0) {
+        const uw = this._uw();
+        const Config = uw.Config;
+        const siblingsMap = Config?.MakerSiblings;
+        const out = [];
+        const seen = new Set();
+        const pushId = (raw) => {
+            const id = Number(raw || 0);
+            if (id > 0 && !seen.has(id)) {
+                seen.add(id);
+                out.push(id);
+            }
+        };
+        for (const pid of seedIds) pushId(pid);
+        if (!siblingsMap) return out;
+        for (const pid of [...out]) {
+            const sibs = siblingsMap[pid] || siblingsMap[String(pid)];
+            if (!Array.isArray(sibs)) continue;
+            for (const sRaw of sibs) {
+                const sid = Number(sRaw || 0);
+                if (!sid || seen.has(sid)) continue;
+                if (targetProductId > 0) {
+                    const sCfg = Config?.Store_GetItemData?.(sid);
+                    if (sCfg && !this._producerOutputsItem(sCfg, targetProductId)) continue;
+                }
+                pushId(sid);
+            }
+        }
+        return out;
+    }
+
+    _getEntityPlacements(targetId) {
+        const uw = this._uw();
+        const gf = this._gf();
+        const lm = gf?.loginModel;
+        const appData = lm?.AppData;
+        const idNum = Number(targetId);
+        if (!idNum) return [];
+
+        const curScene = Number(appData?.scene_select ?? 0);
+        const epoch = this._placementEpoch || 0;
+        const now = Date.now();
+        if (!this._placementCache) this._placementCache = new Map();
+        const cacheKey = `${curScene}:${idNum}`;
+        const cachedPl = this._placementCache.get(cacheKey);
+        if (cachedPl && cachedPl.epoch === epoch && (now - cachedPl.ts) < 2500) {
+            return cachedPl.list;
+        }
+        const mainScene = Number(uw.FarmScene?.SCENE_MAIN ?? 0);
+        const isMainScene = curScene === mainScene;
+        const houseWheres = new Set(['animalHouse', 'birdHouse', 'machineHouse', 'collectHouse', 'beeHouse', 'treeHaven']);
+        const warehouseWheres = new Set(['wareHouse', 'treeHouse', 'aquaWareHouse', 'decorationHouse', 'resolveHouse', 'shopStreet']);
+
+        const placements = [];
+        const seenKeys = new Set();
+        const pushPl = (key, pl) => {
+            if (seenKeys.has(key)) return;
+            seenKeys.add(key);
+            placements.push(pl);
+        };
+
+        try {
+            // 1. Live MapObjects on current farm stage
+            const moList = uw.GameGridData?.getMOList?.(idNum);
+            if (Array.isArray(moList)) {
+                for (const mo of moList) {
+                    if (!mo || mo.isDestroyed) continue;
+                    const uc = Boolean(mo.is_under_construction?.());
+                    pushPl(`mo:${mo.grid_x}:${mo.grid_y}`, {
+                        prio: uc ? 12 : 10,
+                        tier: 'current_map',
+                        where: 'map',
+                        sceneId: curScene,
+                        onCurrentFarm: true,
+                        underConstruction: uc,
+                        id: idNum,
+                        mo,
+                        navParam: { id: idNum, where: 'map', sceneId: curScene, data: { id: idNum, x: mo.grid_x, y: mo.grid_y, under_construction: uc ? 1 : 0 } }
+                    });
+                }
+            }
+
+            // 2. Native NewObjectInfoManager across all scenes (without MakerSiblings inflation for exact entity tracking)
+            const allScenes = appData?.allSceneMap || {};
+            const sceneIds = new Set([curScene]);
+            for (const sKey in allScenes) {
+                const sNum = Number(sKey);
+                if (Number.isFinite(sNum)) sceneIds.add(sNum);
+            }
+
+            for (const sId of sceneIds) {
+                let entries = null;
+                try {
+                    entries = uw.NewObjectInfoManager?.getObjectInfoScene?.(idNum, sId);
+                } catch (e) {}
+                if (!Array.isArray(entries)) continue;
+                for (const entry of entries) {
+                    if (!entry) continue;
+                    const where = String(entry.where || '');
+                    if (entry.data && (entry.data.hide === true || Number(entry.data.hide) === 1 || entry.data.deleted)) continue;
+
+                    if (where === 'map' && entry.data) {
+                        const uc = Boolean(uw.PHPUtil?.toBoolean?.(entry.data.under_construction) && !entry.data.only_upgrade);
+                        const onCur = sId === curScene;
+                        pushPl(`scene:${sId}:map:${entry.data.x}:${entry.data.y}`, {
+                            prio: onCur ? (uc ? 12 : 10) : (uc ? 22 : 20),
+                            tier: onCur ? 'current_map' : 'other_map',
+                            where: 'map',
+                            sceneId: sId,
+                            onCurrentFarm: onCur,
+                            underConstruction: uc,
+                            id: Number(entry.data.id || idNum),
+                            navParam: entry
+                        });
+                    } else if (houseWheres.has(where)) {
+                        // CommercialZone machineHouses only exist on main scene
+                        let czMo = null;
+                        let effectiveOnCur = sId === curScene;
+                        if (where === 'machineHouse') {
+                            try {
+                                const czModel = uw.App?.ControllerManager?.getControllerModel?.(uw.ControllerConst?.CommercialZone);
+                                const wid = entry.houseData?.wid;
+                                if (czModel?.czHouses && Array.isArray(czModel.czHouses)) {
+                                    czMo = czModel.czHouses.find(c => c && !c.isDestroyed && (wid !== undefined ? c.wid == wid : c.items?.some(it => Number(it?.id) === idNum))) || null;
+                                }
+                                if (!czMo && appData?.commercialZone?.houses && wid !== undefined) {
+                                    const inCz = Object.values(appData.commercialZone.houses).some(ch => ch && ch.wid == wid);
+                                    if (inCz && !isMainScene) effectiveOnCur = false;
+                                }
+                            } catch (e) {}
+                        }
+                        if (where === 'machineHouse' && !effectiveOnCur && sId === curScene && !czMo) {
+                            // Verify the house actually exists in curScene map if not CZ
+                            const houseId = Number(entry.houseData?.id || 0);
+                            const hList = houseId ? uw.GameGridData?.getMOList?.(houseId) : null;
+                            if (!hList || hList.length === 0) continue;
+                        }
+                        const keyWid = entry.houseData?.wid || entry.data?.qid || 0;
+                        pushPl(`house:${effectiveOnCur ? curScene : sId}:${where}:${keyWid}:${idNum}`, {
+                            prio: effectiveOnCur ? 11 : 21,
+                            tier: effectiveOnCur ? 'current_house' : 'other_house',
+                            where,
+                            sceneId: effectiveOnCur ? curScene : sId,
+                            onCurrentFarm: effectiveOnCur,
+                            underConstruction: false,
+                            id: idNum,
+                            czMo,
+                            navParam: entry
+                        });
+                    } else if (warehouseWheres.has(where)) {
+                        const onCur = sId === curScene;
+                        pushPl(`wh:${where}:${idNum}`, {
+                            prio: onCur ? 30 : 31,
+                            tier: 'warehouse',
+                            where,
+                            sceneId: sId,
+                            onCurrentFarm: false,
+                            underConstruction: false,
+                            id: idNum,
+                            navParam: entry
+                        });
+                    }
+                }
+            }
+
+            // 3. Direct CommercialZone fallback on main scene
+            if (isMainScene) {
+                try {
+                    const czModel = uw.App?.ControllerManager?.getControllerModel?.(uw.ControllerConst?.CommercialZone);
+                    const czHouses = czModel?.czHouses;
+                    if (Array.isArray(czHouses)) {
+                        for (const czMo of czHouses) {
+                            if (!czMo || czMo.isDestroyed) continue;
+                            if (Array.isArray(czMo.items) && czMo.items.some(it => Number(it?.id) === idNum && !it.hide)) {
+                                pushPl(`cz:${czMo.wid || 0}:${idNum}`, {
+                                    prio: 11,
+                                    tier: 'current_house',
+                                    where: 'machineHouse',
+                                    sceneId: curScene,
+                                    onCurrentFarm: true,
+                                    underConstruction: false,
+                                    id: idNum,
+                                    czMo,
+                                    navParam: { id: idNum, where: 'machineHouse', sceneId: curScene, houseData: czMo.serverData || { wid: czMo.wid, id: czMo.id }, data: { id: idNum, wid: czMo.wid } }
+                                });
+                            }
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            // 4. Enhanced trees stored in TreeStoreHouse (Scene 5 model)
+            const enhList = gf?.s5Controller?.scene5Model?.treehouse_enchanced_items || appData?.treehouse_enchanced_items;
+            if (Array.isArray(enhList) && enhList.some(et => Number(et?.item_id || et?.id) === idNum)) {
+                pushPl(`treehouse_enh:${idNum}`, {
+                    prio: 30,
+                    tier: 'treehouse',
+                    where: 'treeHouse',
+                    sceneId: Number(appData?.treehouse_scene ?? curScene),
+                    onCurrentFarm: false,
+                    underConstruction: false,
+                    id: idNum,
+                    navParam: null
+                });
+            }
+
+            // 5. Gift Box
+            const giftQty = Number(lm?.getGiftsNumById?.(idNum) || lm?.get_gifts_num_by_id?.(idNum) || 0);
+            if (giftQty > 0) {
+                pushPl(`gift:${idNum}`, {
+                    prio: 35,
+                    tier: 'giftbox',
+                    where: 'giftbox',
+                    sceneId: curScene,
+                    onCurrentFarm: false,
+                    underConstruction: false,
+                    id: idNum,
+                    navParam: null
+                });
+            }
+        } catch (e) {}
+
+        placements.sort((a, b) => a.prio - b.prio);
+        this._placementCache.set(cacheKey, { epoch, ts: now, list: placements });
+        return placements;
+    }
+
+    _getBestPlacement(targetId, includeSiblings = false) {
+        const ids = includeSiblings ? this._expandWithMakerSiblings([Number(targetId)]) : [Number(targetId)];
+        let best = null;
+        for (const sid of ids) {
+            const list = this._getEntityPlacements(sid);
+            if (list.length > 0 && (!best || list[0].prio < best.prio)) {
+                best = list[0];
+            }
+        }
+        return best;
+    }
+
+    findPlacedSourceOnCurrentFarm(itemId, itemData = null) {
+        const uw = this._uw();
+        const idNum = Number(itemId) || 0;
+        if (!idNum) return null;
+        const cfg = itemData || uw.Config?.Store_GetItemData?.(idNum) || null;
+        const resolved = this.resolveProducersForItem(idNum, cfg);
+
+        const candidateIds = [];
+        for (const p of resolved.producers) {
+            if (p.cat?.key === 'seed') continue;
+            if (p.bestPlacement?.onCurrentFarm) {
+                candidateIds.push(p);
+            }
+        }
+        if (candidateIds.length > 0) {
+            const best = candidateIds[0].bestPlacement;
+            if (best.czMo) return { type: 'cz', mo: best.czMo, sourceId: best.id, placement: best };
+            if (best.mo) return { type: 'mo', mo: best.mo, sourceId: best.id, placement: best };
+            const houseId = Number(best.navParam?.houseData?.id || 0);
+            if (houseId > 0) {
+                const wid = best.navParam?.houseData?.wid;
+                const hList = uw.GameGridData?.getMOList?.(houseId) || [];
+                const hMo = hList.find(m => m && !m.isDestroyed && (wid === undefined || m.wid == wid)) || hList.find(m => m && !m.isDestroyed);
+                if (hMo) return { type: 'mo', mo: hMo, sourceId: best.id, placement: best };
+            }
+        }
+        if (cfg?.map_object) {
+            const selfBest = this._getBestPlacement(idNum, true);
+            if (selfBest?.onCurrentFarm) {
+                if (selfBest.czMo) return { type: 'cz', mo: selfBest.czMo, sourceId: selfBest.id, placement: selfBest };
+                if (selfBest.mo) return { type: 'mo', mo: selfBest.mo, sourceId: selfBest.id, placement: selfBest };
+            }
+        }
+        return null;
+    }
+
+    _isVoucherShopItem(itemId, itemCfg = null) {
+        const uw = this._uw();
+        const gf = this._gf();
+        const Config = uw.Config;
+        const idNum = Number(itemId || 0);
+        if (!idNum) return false;
+        const cfg = itemCfg || Config?.Store_GetItemData?.(idNum) || null;
+        const nowMs = 1000 * Number(uw.ServerTime?.timestamp || Math.floor(Date.now() / 1000));
+        if (cfg?.limit_config && cfg.limit_config.start_time !== undefined && cfg.limit_config.duration !== undefined) {
+            const endMs = 1000 * Number(cfg.limit_config.start_time) + 3600 * Number(cfg.limit_config.duration) * 24 * 1000;
+            if (nowMs >= endMs) return false;
+        }
+        try {
+            if (Array.isArray(Config?.StoreShipOrder) && Config.StoreShipOrder.some(x => Number(x) === idNum)) {
+                return true;
+            }
+            const soModel = gf?.shipOrderController?.model || uw.App?.ControllerManager?.getControllerModel?.(uw.ControllerConst?.ShipOrder);
+            const cash3List = typeof soModel?.getCash3Shop === 'function'
+                ? soModel.getCash3Shop()
+                : (Array.isArray(soModel?.shipordersExtra?.shop) ? soModel.shipordersExtra.shop : null);
+            if (Array.isArray(cash3List) && cash3List.some(it => Number(typeof it === 'object' ? it?.id : it) === idNum)) {
+                return true;
+            }
+        } catch (e) {}
+        return false;
+    }
+
+    resolveProducersForItem(itemId, itemData = null, opts = null) {
         const uw = this._uw();
         const gf = this._gf();
         const Config = uw.Config;
@@ -24181,49 +25077,68 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
         const isCraftable = Boolean(cfg && uw.CraftUtils?.canBeCraft?.(cfg));
         const isDirectEntity = directEntityKeys.has(cat.key) && !isCraftable;
 
-        const producerIds = [];
-        const pushPid = (raw) => {
+        const baseIds = [];
+        const craftIds = new Set();
+        const pushPid = (raw, isCraft = false) => {
             const pid = Number(raw || 0);
-            if (pid > 0 && pid !== idNum && !producerIds.includes(pid)) {
-                producerIds.push(pid);
+            if (pid > 0 && pid !== idNum) {
+                if (!baseIds.includes(pid)) baseIds.push(pid);
+                if (isCraft) craftIds.add(pid);
             }
         };
 
         if (!isDirectEntity && cfg) {
-            // 1. Native CraftUtils shop building for craftable items
+            // 1. Native CraftUtils shop building + full crafting recipes map
             if (isCraftable && uw.CraftUtils?.timeShopHash) {
                 const hash = uw.CraftUtils.timeShopHash;
-                if (cfg.cook_food) { pushPid(hash.kitchen_1); pushPid(hash.kitchen_2); }
-                else if (cfg.workshop_product) pushPid(hash.workshop);
-                else if (cfg.beautyshop_product) pushPid(hash.dessertshop);
-                else if (cfg.beautyshop2_product) pushPid(hash.beautyshop);
-                else if (cfg.floral_product) pushPid(hash.floralartshop);
-                else if (cfg.watershop_product) pushPid(hash.watershop);
-                else if (cfg.doll_product) pushPid(hash.dollshop);
-                else if (cfg.hobbyshop_product) pushPid(hash.hobbyshop);
-                else if (cfg.santaworkshop_product) pushPid(hash.santashop);
-                else if (cfg.refreshshop_product) pushPid(hash.superworkshop);
-                else if (cfg.sculptureshop_product) pushPid(hash.sculptureshop);
-                else if (cfg.candyshop_product) pushPid(hash.CandyShop);
-                else if (cfg.animalworkshop_product) pushPid(hash.animalworkshop);
+                if (cfg.cook_food) { pushPid(hash.kitchen_1, true); pushPid(hash.kitchen_2, true); }
+                else if (cfg.workshop_product) pushPid(hash.workshop, true);
+                else if (cfg.beautyshop_product) pushPid(hash.dessertshop, true);
+                else if (cfg.beautyshop2_product) pushPid(hash.beautyshop, true);
+                else if (cfg.floral_product) pushPid(hash.floralartshop, true);
+                else if (cfg.watershop_product) pushPid(hash.watershop, true);
+                else if (cfg.doll_product) pushPid(hash.dollshop, true);
+                else if (cfg.hobbyshop_product) pushPid(hash.hobbyshop, true);
+                else if (cfg.santaworkshop_product) pushPid(hash.santashop, true);
+                else if (cfg.refreshshop_product) pushPid(hash.superworkshop, true);
+                else if (cfg.sculptureshop_product) pushPid(hash.sculptureshop, true);
+                else if (cfg.candyshop_product) pushPid(hash.CandyShop, true);
+                else if (cfg.animalworkshop_product) pushPid(hash.animalworkshop, true);
+            }
+            const craftBuildings = this._getCraftRecipeBuildingsMap().get(idNum);
+            if (Array.isArray(craftBuildings)) {
+                for (const bid of craftBuildings) pushPid(bid, true);
             }
 
-            // 2. Native InfoModel.getAllMachines (covers machines, animals, fishpond, craft buildings, producer)
-            try {
-                if (gf?.infoModel?.getAllMachines) {
-                    const list = gf.infoModel.getAllMachines(cfg, false);
-                    if (Array.isArray(list)) {
-                        for (const m of list) {
-                            if (m && m.id) pushPid(m.id);
+            // 2. Native InfoModel.getAllMachines (guarded against re-entry)
+            if (!opts?.skipInfoModel && !this._inResolveProducers) {
+                this._inResolveProducers = true;
+                try {
+                    if (gf?.infoModel?.getAllMachines) {
+                        const list = gf.infoModel.getAllMachines(cfg, false);
+                        if (Array.isArray(list)) {
+                            for (const m of list) {
+                                if (m && m.id) pushPid(m.id);
+                            }
                         }
                     }
+                } catch (e) {} finally {
+                    this._inResolveProducers = false;
+                }
+            }
+
+            // 3. ShopModel.producers reverse map
+            try {
+                const shopProds = gf?.shopModel?.producers?.[idNum];
+                if (Array.isArray(shopProds)) {
+                    for (const pid of shopProds) pushPid(pid);
                 }
             } catch (e) {}
 
-            // 3. Explicit cfg.producer (trees, seeds, animals, machines, craft buildings)
+            // 4. Explicit cfg.producer (trees, seeds, animals, machines, craft buildings)
             if (cfg.producer) pushPid(cfg.producer);
 
-            // 4. Reverse Config.Store table (st.product -> producer)
+            // 5. Full Reverse Config.Store table (product, multi_product, multi_level_tree, MultiCollectBuilding, etc.)
             const pIdx = this._ensureProductProducerIndex();
             const rev = pIdx.get(idNum);
             if (Array.isArray(rev)) {
@@ -24231,22 +25146,52 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
             }
         }
 
+        // Expand ALL candidate producer IDs via MakerSiblings so every upgraded/alternate variant is included
+        const producerIds = this._expandWithMakerSiblings(baseIds, isDirectEntity ? 0 : idNum);
+
+        const skipPlacement = Boolean(opts?.skipPlacement);
         const producers = producerIds.map((pid) => {
             const pCfg = Config?.Store_GetItemData?.(pid) || null;
             const pCat = this.classifyItem(pid, pCfg);
             const pName = Config?.Store_GetName?.(pid) || pCfg?.name || `#${pid}`;
-            const pOwn = this.getOwnershipInfo(pid);
+            const pOwn = skipPlacement ? { isOwned: false, ownedCount: 0 } : this.getOwnershipInfo(pid);
+            const bestPlacement = skipPlacement ? null : this._getBestPlacement(pid, false);
+            const isCraftBuilding = craftIds.has(pid);
+            const inShop = !skipPlacement && Boolean(uw.GameUtils?.isShopSaleItem?.(pid));
+            const inVoucherShop = !skipPlacement && this._isVoucherShopItem(pid, pCfg);
+            let sortPrio = 60;
+            if (bestPlacement) sortPrio = bestPlacement.prio;
+            else if (pOwn.isOwned) sortPrio = 38;
+            else if (inShop) sortPrio = 50;
+            else if (inVoucherShop) sortPrio = 52;
+
             return {
                 id: pid,
                 cfg: pCfg,
                 cat: pCat,
                 name: pName,
-                own: pOwn
+                own: pOwn,
+                isCraftBuilding,
+                bestPlacement,
+                onCurrentFarm: Boolean(bestPlacement?.onCurrentFarm),
+                inShop,
+                inVoucherShop,
+                sortPrio
             };
         });
 
-        // Sort: owned producers first, then trees/seeds/machines/buildings
-        producers.sort((a, b) => Number(Boolean(b.own?.isOwned)) - Number(Boolean(a.own?.isOwned)));
+        // Smart Priority:
+        // 1. Current Farm Map (10) -> Current Farm House/CZ (11) -> Current Farm Under-Construction (12)
+        // 2. Other Farms Map/House (20-22)
+        // 3. Warehouses / TreeStoreHouse / ShopStreet (30-31)
+        // 4. Gift Box (35) -> Other Owned (38)
+        // 5. Shop (50) -> Unavailable/Archived (60)
+        producers.sort((a, b) => {
+            if (a.sortPrio !== b.sortPrio) return a.sortPrio - b.sortPrio;
+            const ownDiff = Number(Boolean(b.own?.isOwned)) - Number(Boolean(a.own?.isOwned));
+            if (ownDiff !== 0) return ownDiff;
+            return (b.own?.ownedCount || 0) - (a.own?.ownedCount || 0);
+        });
 
         return {
             itemId: idNum,
@@ -24256,8 +25201,136 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
             isDirectEntity,
             isCraftable,
             isProduct: !isDirectEntity && (cat.key === 'product' || isCraftable || producers.length > 0),
+            directVoucherShop: !skipPlacement && this._isVoucherShopItem(idNum, cfg),
             producers
         };
+    }
+
+    _enrichInfoMachinesList(infoModel, itemCfg, list, doSort = true) {
+        if (!itemCfg?.id || !Array.isArray(list)) return list;
+        const uw = this._uw();
+        const gf = this._gf();
+        const Config = uw.Config;
+        const curScene = Number(gf?.loginModel?.AppData?.scene_select ?? -1);
+        const epoch = this._placementEpoch || 0;
+        const now = Date.now();
+        if (!this._enrichedMachinesMeta) this._enrichedMachinesMeta = new WeakMap();
+        const cachedMeta = this._enrichedMachinesMeta.get(list);
+        if (cachedMeta && cachedMeta.scene === curScene && cachedMeta.epoch === epoch && (now - cachedMeta.ts) < 2000 && (!doSort || cachedMeta.sorted)) {
+            return list;
+        }
+        if (!cachedMeta || cachedMeta.scene !== curScene || cachedMeta.epoch !== epoch || (now - cachedMeta.ts) >= 2000) {
+            const resolved = this.resolveProducersForItem(itemCfg.id, itemCfg, { skipInfoModel: true, skipPlacement: true });
+            if (resolved && Array.isArray(resolved.producers) && resolved.producers.length > 0) {
+                const existingIds = new Set(list.map(m => Number(m?.id || 0)).filter(n => n > 0));
+                for (const p of resolved.producers) {
+                    if (!p || !p.id || existingIds.has(p.id)) continue;
+                    const pCfg = p.cfg || Config?.Store_GetItemData?.(p.id);
+                    if (pCfg) {
+                        list.push(pCfg);
+                        existingIds.add(p.id);
+                    }
+                }
+            }
+        }
+        this._enrichedMachinesMeta.set(list, { scene: curScene, epoch, ts: now, sorted: Boolean(doSort) });
+        if (doSort && typeof infoModel?.sortMachine === 'function') {
+            infoModel.sortMachine(list);
+        }
+        return list;
+    }
+
+    _enhanceInfoGoToParams(infoModel, machineList) {
+        if (!infoModel?.gotoParam || !Array.isArray(machineList)) return;
+        const uw = this._uw();
+        const gf = this._gf();
+        const jumpType = uw.InfoGoToType || {};
+        const findLabel = this._lang('go_to_find_it_button', 'اذهب للعثور عليه');
+        const voucherLabel = this._lang('go_to_voucher_shop_button', 'متجر القسائم');
+        const shopLabel = this._lang('go_to_shop_button', 'متجر اللعبة');
+        const curScene = Number(gf?.loginModel?.AppData?.scene_select ?? -1);
+        const epoch = this._placementEpoch || 0;
+        const now = Date.now();
+        if (!this._goToEnhancedMeta) this._goToEnhancedMeta = new WeakMap();
+        if (!this._goToEnhancedCache) this._goToEnhancedCache = new Map();
+
+        for (const m of machineList) {
+            const nid = Number(m?.id || 0);
+            if (!nid) continue;
+            let params = infoModel.gotoParam[nid];
+            if (!Array.isArray(params)) {
+                params = [];
+                infoModel.gotoParam[nid] = params;
+            }
+            const meta = this._goToEnhancedMeta.get(params);
+            if (meta && meta.scene === curScene && meta.epoch === epoch && (now - meta.ts) < 2000) {
+                continue;
+            }
+
+            let cachedEntry = this._goToEnhancedCache.get(nid);
+            if (!cachedEntry || cachedEntry.scene !== curScene || cachedEntry.epoch !== epoch || (now - cachedEntry.ts) >= 2000) {
+                const best = this._getBestPlacement(nid, true);
+                let bestFind = null;
+                if (best && (best.tier === 'current_map' || best.tier === 'current_house' || best.tier === 'other_map' || best.tier === 'other_house')) {
+                    const targetObjId = Number(best.id || nid);
+                    bestFind = {
+                        targetObjId,
+                        prio: best.prio,
+                        onCurrentFarm: Boolean(best.onCurrentFarm),
+                        navParam: best.navParam || { id: targetObjId, where: best.where, sceneId: best.sceneId, data: best.mo ? { id: targetObjId, x: best.mo.grid_x, y: best.mo.grid_y } : undefined }
+                    };
+                }
+                cachedEntry = {
+                    scene: curScene,
+                    epoch,
+                    ts: now,
+                    bestFind,
+                    hasShop: jumpType.Shop !== undefined && Boolean(uw.GameUtils?.isShopSaleItem?.(nid)),
+                    hasVoucherShop: jumpType.VoucherShop !== undefined && this._isVoucherShopItem(nid, m)
+                };
+                this._goToEnhancedCache.set(nid, cachedEntry);
+            }
+
+            const bf = cachedEntry.bestFind;
+            if (bf) {
+                const existingIdx = params.findIndex(p => p && p.type === jumpType.FindIt);
+                if (existingIdx >= 0) {
+                    const ex = params[existingIdx];
+                    if (bf.onCurrentFarm || Number(ex.priority) > bf.prio) {
+                        ex.id = bf.targetObjId;
+                        ex.priority = bf.prio;
+                        ex.otherParam = bf.navParam;
+                        if (!ex.btnLabel) ex.btnLabel = findLabel;
+                    }
+                } else {
+                    params.unshift({
+                        id: bf.targetObjId,
+                        type: jumpType.FindIt,
+                        btnLabel: findLabel,
+                        priority: bf.prio,
+                        otherParam: bf.navParam
+                    });
+                }
+            }
+            if (cachedEntry.hasShop && !params.some(p => p && p.type === jumpType.Shop)) {
+                params.push({
+                    id: nid,
+                    type: jumpType.Shop,
+                    btnLabel: shopLabel,
+                    priority: 50
+                });
+            }
+            if (cachedEntry.hasVoucherShop && !params.some(p => p && p.type === jumpType.VoucherShop)) {
+                params.push({
+                    id: nid,
+                    type: jumpType.VoucherShop,
+                    btnLabel: voucherLabel,
+                    priority: 52
+                });
+            }
+            params.sort((a, b) => (Number(a?.priority) || 9999) - (Number(b?.priority) || 9999));
+            this._goToEnhancedMeta.set(params, { scene: curScene, epoch, ts: now });
+        }
     }
 
     _showSourceToast(msg) {
@@ -24273,22 +25346,109 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
         } catch (e) {}
     }
 
-    _navigateToEntity(targetId, displayLabel = '') {
+    _navigateToPlacement(pl, displayLabel = '') {
+        if (!pl) return false;
         const uw = this._uw();
         const gf = this._gf();
-        const lm = gf?.loginModel;
-        const appData = lm?.AppData;
+        const appData = gf?.loginModel?.AppData;
+
+        try {
+            if (pl.tier === 'current_map' && pl.mo) {
+                const mo = pl.mo;
+                try { gf?.gameController?.gameUIView?.closeAll?.(); } catch (e) {}
+                try {
+                    const treeCls = uw.Tree;
+                    if (mo.greenhouse && (!treeCls || mo instanceof treeCls)) {
+                        mo.greenhouse.showGreenhouseGrid?.();
+                        mo.setHide?.(false);
+                    } else {
+                        gf?.gameController?.hideGreenhouseGrid?.();
+                    }
+                } catch (e) {}
+                const gv = gf?.gameController?.gameView || uw.App?.ViewManager?.getView?.(uw.ViewConst?.Game);
+                if (gv && gv.content && typeof gv.cameraMoveToMapObject3 === 'function') {
+                    gv.cameraMoveToMapObject3(mo);
+                    if (displayLabel) this._showSourceToast(`📍 تم التوجيه إلى: ${displayLabel}`);
+                    return true;
+                }
+                if (uw.App?.ControllerManager && uw.ControllerConst?.Game !== undefined && uw.GameConst?.FIND_MAPOBJECT_BY_SEARCH !== undefined) {
+                    uw.App.ControllerManager.applyFunc(uw.ControllerConst.Game, uw.GameConst.FIND_MAPOBJECT_BY_SEARCH, mo);
+                    if (displayLabel) this._showSourceToast(`📍 تم التوجيه إلى: ${displayLabel}`);
+                    return true;
+                }
+            }
+
+            if (pl.czMo) {
+                try { gf?.gameController?.gameUIView?.closeAll?.(); } catch (e) {}
+                if (uw.App?.ControllerManager && uw.ControllerConst?.Game !== undefined && uw.GameConst?.FIND_MAPOBJECT_BY_SEARCH !== undefined) {
+                    uw.App.ControllerManager.applyFunc(uw.ControllerConst.Game, uw.GameConst.FIND_MAPOBJECT_BY_SEARCH, pl.czMo);
+                    if (displayLabel) this._showSourceToast(`📍 انتقال إلى المنطقة التجارية: ${displayLabel}`);
+                    return true;
+                }
+                if (typeof gf?.gameController?.onFindMapobjectBySearch === 'function') {
+                    gf.gameController.onFindMapobjectBySearch(pl.czMo);
+                    if (displayLabel) this._showSourceToast(`📍 انتقال إلى المنطقة التجارية: ${displayLabel}`);
+                    return true;
+                }
+            }
+
+            if (pl.tier === 'treehouse') {
+                const treeHouseMo = uw.GameGridData?.getMOInAllScene?.(uw.SpecialMoId?.TreeStoreHouse || 200988);
+                if (treeHouseMo && uw.ControllerConst?.StoreHouse !== undefined && uw.StoreHouseConst?.Open !== undefined) {
+                    uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.StoreHouse, uw.StoreHouseConst.Open, treeHouseMo, appData?.treehouse_scene, displayLabel || undefined);
+                    if (displayLabel) this._showSourceToast(`🌳 الشجرة في مستودع الأشجار: ${displayLabel}`);
+                    return true;
+                }
+            }
+
+            if (pl.tier === 'giftbox') {
+                if (uw.ControllerConst?.GiftBox !== undefined && uw.GiftBoxConst?.OPEN !== undefined) {
+                    uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.GiftBox, uw.GiftBoxConst.OPEN, { id: pl.id });
+                    if (displayLabel) this._showSourceToast(`🎁 موجود في صندوق الهدايا: ${displayLabel}`);
+                    return true;
+                }
+            }
+
+            const first = pl.navParam;
+            if (first) {
+                if (first.hasOwnProperty?.('houseData') || first.houseData) {
+                    uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.Task, uw.TaskConst.GO_WHERE, first);
+                    if (displayLabel) this._showSourceToast(`📍 انتقال إلى: ${displayLabel}`);
+                    return true;
+                }
+                if (first.data) {
+                    uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.Game, uw.GameConst.JUMP_TO_MAPOBJECT, {
+                        id: first.data.id || pl.id,
+                        grid_x: first.data.x,
+                        grid_y: first.data.y
+                    });
+                    if (displayLabel) this._showSourceToast(`📍 تم التوجيه إلى: ${displayLabel}`);
+                    return true;
+                }
+            }
+        } catch (e) {}
+        return false;
+    }
+
+    _navigateToEntity(targetId, displayLabel = '') {
+        const uw = this._uw();
         const idNum = Number(targetId);
         if (!idNum) return false;
 
+        // 1. Strict priority across exact target + MakerSiblings (Current Farm -> Other Farms -> Warehouses -> GiftBox)
+        const best = this._getBestPlacement(idNum, true);
+        if (best && this._navigateToPlacement(best, displayLabel)) {
+            return true;
+        }
+
+        // 2. Native NewObjectInfoManager fallback
         try {
             let objInfo = uw.NewObjectInfoManager?.getAllObjectInfo?.(idNum, true);
             if (objInfo && !objInfo.current?.length && !objInfo.others?.length && !objInfo.giftId && typeof uw.NewObjectInfoManager?.getAllObjectInfoWithSame === 'function') {
                 objInfo = uw.NewObjectInfoManager.getAllObjectInfoWithSame(idNum);
             }
-
             if (objInfo && ((objInfo.current && objInfo.current.length > 0) || (objInfo.others && objInfo.others.length > 0))) {
-                const first = uw.NewTaskInfoManager?.getFirstData?.(objInfo) || objInfo.current?.[0] || objInfo.others?.[0];
+                const first = objInfo.current?.[0] || uw.NewTaskInfoManager?.getFirstData?.(objInfo) || objInfo.others?.[0];
                 if (first) {
                     if (first.hasOwnProperty?.('houseData') || first.houseData) {
                         uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.Task, uw.TaskConst.GO_WHERE, first);
@@ -24306,23 +25466,8 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
                     }
                 }
             }
-
-            // Enhanced trees in TreeStoreHouse (Scene 5 model)
-            const enhList = gf?.s5Controller?.scene5Model?.treehouse_enchanced_items || appData?.treehouse_enchanced_items;
-            if (Array.isArray(enhList) && enhList.some(et => Number(et?.item_id || et?.id) === idNum)) {
-                const treeHouseMo = uw.GameGridData?.getMOInAllScene?.(uw.SpecialMoId?.TreeStoreHouse || 200988);
-                if (treeHouseMo && uw.ControllerConst?.StoreHouse !== undefined && uw.StoreHouseConst?.Open !== undefined) {
-                    uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.StoreHouse, uw.StoreHouseConst.Open, treeHouseMo, appData?.treehouse_scene, displayLabel || undefined);
-                    if (displayLabel) this._showSourceToast(`🌳 الشجرة في مستودع الأشجار: ${displayLabel}`);
-                    return true;
-                }
-            }
-
-            // Free codes / items in Gift Box (including MakerSiblings giftId)
-            const giftQty = Number(lm?.getGiftsNumById?.(idNum) || lm?.get_gifts_num_by_id?.(idNum) || 0);
-            const giftTargetId = Number(objInfo?.giftId || (giftQty > 0 ? idNum : 0));
-            if (giftTargetId > 0 && uw.ControllerConst?.GiftBox !== undefined && uw.GiftBoxConst?.OPEN !== undefined) {
-                uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.GiftBox, uw.GiftBoxConst.OPEN, { id: giftTargetId });
+            if (objInfo?.giftId > 0 && uw.ControllerConst?.GiftBox !== undefined && uw.GiftBoxConst?.OPEN !== undefined) {
+                uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.GiftBox, uw.GiftBoxConst.OPEN, { id: objInfo.giftId });
                 if (displayLabel) this._showSourceToast(`🎁 موجود في صندوق الهدايا: ${displayLabel}`);
                 return true;
             }
@@ -24347,20 +25492,7 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
         const cfg = resolved.cfg;
         const ST = uw.Config_Store$Type || {};
 
-        // 1. Craftable dishes / shop items: open exact crafting building if owned, else GiftBox/Shop/Finder
-        if (resolved.isCraftable && uw.CraftUtils?.craftHandler) {
-            const shopProd = resolved.producers[0];
-            if (shopProd?.own?.isOwned) {
-                uw.CraftUtils.craftHandler(idNum);
-                this._showSourceToast(`🏭 تصنيع في ${shopProd.name}: ${resolved.name}`);
-                return true;
-            }
-            if (shopProd && this._navigateToEntity(shopProd.id, shopProd.name)) {
-                return true;
-            }
-        }
-
-        // 2. Direct Seed or Product whose producer is a Seed -> navigate/open Seed in Shop
+        // 1. Direct Seed -> navigate if planted/stored, else open Seed in Shop
         if (cfg?.type === (ST.Seeds || 'seeds')) {
             if (this._navigateToEntity(idNum, resolved.name)) return true;
             if (uw.App?.ControllerManager && uw.ControllerConst?.Shop !== undefined && uw.ShopConst?.OPEN !== undefined) {
@@ -24369,10 +25501,42 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
             }
         }
 
-        // 3. Produced product -> resolve & navigate to exact producing Tree / Code / Machine (including Gift Box free codes)
+        // 2. Produced/Craftable item -> evaluate ALL producers by unified global priority:
+        //    Priority 1: Any producer/variant placed on player's CURRENT farm
+        //    Priority 2: Craftable in owned building / Other farms / Warehouses / Gift Box
+        //    Priority 3: Shops / InfoFrom / Source Finder
         if (resolved.isProduct && resolved.producers.length > 0) {
+            const topProd = resolved.producers[0];
+
+            // 2a. If ANY producer/habitat/machine/tree is placed on the CURRENT farm, go straight to it!
+            if (topProd && topProd.onCurrentFarm && topProd.bestPlacement) {
+                if (topProd.isCraftBuilding && resolved.isCraftable && uw.CraftUtils?.craftHandler) {
+                    uw.CraftUtils.craftHandler(idNum);
+                    this._showSourceToast(`🏭 تصنيع في ${topProd.name}: ${resolved.name}`);
+                    return true;
+                }
+                if (this._navigateToPlacement(topProd.bestPlacement, `${topProd.name} (${resolved.name})`)) {
+                    return true;
+                }
+            }
+
+            // 2b. Craftable item whose building is owned anywhere (e.g. other farm / unlocked)
+            if (resolved.isCraftable && uw.CraftUtils?.craftHandler) {
+                const craftProd = resolved.producers.find(p => p.isCraftBuilding && p.own?.isOwned) || resolved.producers.find(p => p.isCraftBuilding);
+                if (craftProd?.own?.isOwned) {
+                    uw.CraftUtils.craftHandler(idNum);
+                    this._showSourceToast(`🏭 تصنيع في ${craftProd.name}: ${resolved.name}`);
+                    return true;
+                }
+            }
+
+            // 2c. Walk all producers in sorted priority order (other farms -> warehouses -> gift box)
             for (const prod of resolved.producers) {
                 if (prod.cat.key === 'seed') {
+                    const planted = this._getBestPlacement(prod.id, false);
+                    if (planted && planted.tier !== 'giftbox' && this._navigateToPlacement(planted, `${prod.name} (${resolved.name})`)) {
+                        return true;
+                    }
                     const seedGift = Number(gf?.loginModel?.getGiftsNumById?.(prod.id) || 0);
                     if (seedGift > 0 && uw.ControllerConst?.GiftBox !== undefined && uw.GiftBoxConst?.OPEN !== undefined) {
                         uw.App.ControllerManager.applyFunc(uw.ControllerConst.GiftBox, uw.GiftBoxConst.OPEN, { id: prod.id });
@@ -24384,12 +25548,15 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
                         return true;
                     }
                 }
+                if (prod.bestPlacement && this._navigateToPlacement(prod.bestPlacement, `${prod.name} (${resolved.name})`)) {
+                    return true;
+                }
                 if (this._navigateToEntity(prod.id, `${prod.name} (${resolved.name})`)) {
                     return true;
                 }
             }
 
-            // Not owned anywhere: check if native InfoFromView has sources, else open Finder on the producing Tree/Code
+            // 2d. Not owned anywhere: native InfoFromView (enriched with all producers) or Shop or Finder
             try {
                 const machines = cfg && gf?.infoModel?.getAllMachines ? gf.infoModel.getAllMachines(cfg, false) : [];
                 if (Array.isArray(machines) && machines.length > 0 && typeof gf?.infoController?.onShowFrom === 'function') {
@@ -24398,22 +25565,37 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
                 }
             } catch (e) {}
 
-            const primaryProd = resolved.producers[0];
-            if (primaryProd && uw.GameUtils?.isShopSaleItem?.(primaryProd.id) && uw.ControllerConst?.Shop !== undefined && uw.ShopConst?.OPEN !== undefined) {
-                uw.App.ControllerManager.applyFunc(uw.ControllerConst.Shop, uw.ShopConst.OPEN, { id: primaryProd.id });
-                this._showSourceToast(`🛒 المصدر غير مملوك — فتح المتجر: ${primaryProd.name}`);
+            const shopProd = resolved.producers.find(p => uw.GameUtils?.isShopSaleItem?.(p.id)) || topProd;
+            if (shopProd && uw.GameUtils?.isShopSaleItem?.(shopProd.id) && uw.ControllerConst?.Shop !== undefined && uw.ShopConst?.OPEN !== undefined) {
+                uw.App.ControllerManager.applyFunc(uw.ControllerConst.Shop, uw.ShopConst.OPEN, { id: shopProd.id });
+                this._showSourceToast(`🛒 المصدر غير مملوك — فتح المتجر: ${shopProd.name}`);
                 return true;
             }
-            this.openFinder(primaryProd?.id || idNum);
+            const voucherProd = resolved.producers.find(p => p.inVoucherShop || this._isVoucherShopItem(p.id, p.cfg));
+            if (voucherProd && uw.ControllerConst?.ShipOrder !== undefined && uw.ShipOrderConst?.OPEN_SHOP !== undefined) {
+                uw.App.ControllerManager.applyFunc(uw.ControllerConst.ShipOrder, uw.ShipOrderConst.OPEN_SHOP, { id: voucherProd.id });
+                this._showSourceToast(`🎟️ متاح في متجر قسائم السيارة: ${voucherProd.name}`);
+                return true;
+            }
+            if (this._isVoucherShopItem(idNum, cfg) && uw.ControllerConst?.ShipOrder !== undefined && uw.ShipOrderConst?.OPEN_SHOP !== undefined) {
+                uw.App.ControllerManager.applyFunc(uw.ControllerConst.ShipOrder, uw.ShipOrderConst.OPEN_SHOP, { id: idNum });
+                this._showSourceToast(`🎟️ متاح في متجر قسائم السيارة: ${resolved.name}`);
+                return true;
+            }
+            this.openFinder(topProd?.id || idNum);
             return true;
         }
 
-        // 4. Direct placeable Tree / Machine / Animal / Building
+        // 3. Direct placeable Tree / Machine / Animal / Building
         if (this._navigateToEntity(idNum, resolved.name)) {
             return true;
         }
         if (uw.GameUtils?.isShopSaleItem?.(idNum) && uw.ControllerConst?.Shop !== undefined && uw.ShopConst?.OPEN !== undefined) {
             uw.App.ControllerManager.applyFunc(uw.ControllerConst.Shop, uw.ShopConst.OPEN, { id: idNum });
+            return true;
+        }
+        if (this._isVoucherShopItem(idNum, cfg) && uw.ControllerConst?.ShipOrder !== undefined && uw.ShipOrderConst?.OPEN_SHOP !== undefined) {
+            uw.App.ControllerManager.applyFunc(uw.ControllerConst.ShipOrder, uw.ShipOrderConst.OPEN_SHOP, { id: idNum });
             return true;
         }
         if (typeof gf?.infoController?.onShowFrom === 'function') {
@@ -25770,15 +26952,16 @@ SF.OwnershipAndSourceFinderModule = class OwnershipAndSourceFinderModule extends
 
         let producerHtml = '';
         if (resolved.isProduct && resolved.producers.length > 0) {
-            producerHtml = resolved.producers.slice(0, 3).map((p) => {
+            producerHtml = resolved.producers.slice(0, 6).map((p) => {
                 const pOwn = p.own || this.getOwnershipInfo(p.id);
                 const pBadge = this.formatOwnershipBadgeText(pOwn);
-                const pColor = pOwn.isOwned ? '#86efac' : '#fca5a5';
+                const pColor = p.onCurrentFarm ? '#4ade80' : (pOwn.isOwned ? '#86efac' : '#fca5a5');
                 const pIcon = p.cat.key === 'tree' ? '🌳' : (p.cat.key === 'seed' ? '🌾' : (p.cat.key === 'animal' ? '🐾' : '🏭'));
+                const locTag = p.onCurrentFarm ? ' • 📍 في المزرعة الحالية' : '';
                 const pDetail = pOwn.breakdown?.length ? ` (${this._esc(pOwn.breakdown.join(' | '))})` : '';
                 return `
                     <div class="sf-of-src-row ${pOwn.isOwned ? 'active' : 'archived'}">
-                        <span>${pIcon} <b>${this._esc(p.cat.label)} المنتج:</b> ${this._esc(p.name)} (#${p.id})${pDetail}</span>
+                        <span>${pIcon} <b>${this._esc(p.cat.label)} المنتج:</b> ${this._esc(p.name)} (#${p.id})${locTag}${pDetail}</span>
                         <span class="sf-of-src-cost" style="color:${pColor};">${this._esc(pBadge)}</span>
                     </div>
                 `;
@@ -27807,11 +28990,17 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         this._keyToMo = new Map();
         this._duplicatePids = new Set();
         this._itemImgCache = new Map();
+        this._matSourceCache = new Map();
         this._canvasBadges = new Map();
         this._domRows = new Map();
         this._itemTimers = new Map();
         this._debounceTimers = new Map();
         this._lastActionAt = new Map();
+        this._pendingOps = new Map();
+        this._serverStartTimes = new Map();
+        this._collectCooldown = new Map();
+        this._safeCollectAt = new Map();
+        this._pendingCollects = new Map();
 
         this._storageLoaded = false;
         this._loadedUid = null;
@@ -27909,46 +29098,26 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         return 0;
     }
 
-    _getBarnStock(itemId) {
+    _getIngredientInventory(itemId) {
         const uw = this._uw();
-        const lm = uw.GF?.loginModel;
+        const gf = uw.GF;
+        const lm = gf?.loginModel;
         const id = Number(itemId) || 0;
-        if (!lm || !id) return 0;
-        try {
-            // Barn storage - animals, crops, materials stored in barn
-            if (typeof lm.getStorageQtyById === 'function') {
-                return Math.max(0, Number(lm.getStorageQtyById(id)) || 0);
-            }
-            if (lm.AppData?.storage) {
-                return Math.max(0, Number(lm.AppData.storage[String(id)]) || 0);
-            }
-            // Try barn-specific storage
-            if (lm.AppData?.barnStorage) {
-                return Math.max(0, Number(lm.AppData.barnStorage[String(id)]) || 0);
-            }
-        } catch (e) {}
-        return 0;
-    }
+        let barn = 0;
+        if (!id || !lm) return { barn: 0, total: 0 };
 
-    _getWarehouseStock(itemId) {
-        const uw = this._uw();
-        const lm = uw.GF?.loginModel;
-        const id = Number(itemId) || 0;
-        if (!lm || !id) return 0;
         try {
-            // Warehouse storage - general storage
-            if (typeof lm.getStorageQtyById === 'function') {
-                return Math.max(0, Number(lm.getStorageQtyById(id)) || 0);
+            // Rely strictly on actual Barn inventory (BarnModel.getOwnNum -> LoginModel.getStorageQtyById)
+            if (typeof gf?.barnModel?.getOwnNum === 'function') {
+                barn = Math.max(0, Number(gf.barnModel.getOwnNum(id)) || 0);
+            } else {
+                barn = this._getStock(id);
             }
-            if (lm.AppData?.storage) {
-                return Math.max(0, Number(lm.AppData.storage[String(id)]) || 0);
-            }
-            // Try warehouse-specific storage
-            if (lm.AppData?.warehouseStorage) {
-                return Math.max(0, Number(lm.AppData.warehouseStorage[String(id)]) || 0);
-            }
-        } catch (e) {}
-        return 0;
+        } catch (e) {
+            barn = this._getStock(id);
+        }
+
+        return { barn, total: barn };
     }
 
     _applyItemImg(imgEl, itemId, fallbackName = '') {
@@ -28071,57 +29240,969 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         }, 2600);
     }
 
-    _openMaterialSearch(itemId, itemName = '') {
-        const uw = this._uw();
-        const finder = SF?.ownershipFinder
-            || uw.SF?.ownershipFinder
-            || SF?.modules?.getModules?.().find(m => m && m.id === 'ownership_source_finder');
-        if (finder && typeof finder.openFinder === 'function') {
-            const q = Number(itemId) > 0 ? String(Number(itemId)) : String(itemName || '').trim();
-            finder.openFinder(q);
-            return;
-        }
-        this._toast(`🔍 ${itemName || `#${itemId}`} — دليل المصادر غير متاح حالياً`);
+    _closeUiForNavigation(modal = null) {
+        try {
+            if (modal && modal.parentNode) modal.remove();
+            else document.getElementById('sf-ps-modal')?.remove();
+        } catch (e) {}
+        try {
+            const appEl = window.SF?.ui?.app || this._uw().SF?.ui?.app;
+            if (appEl && !appEl.classList.contains('sf-hidden')) {
+                appEl.classList.add('sf-hidden');
+            }
+        } catch (e) {}
     }
 
-    _navigateToMaterialSource(itemId, itemName = '') {
+    _getMaterialSourceInfo(itemId) {
+        const idNum = Number(itemId) || 0;
+        if (!idNum) return { key: 'shop', label: 'متجر', icon: '🛒', producerName: '' };
+        if (this._matSourceCache.has(idNum)) return this._matSourceCache.get(idNum);
+
         const uw = this._uw();
-        const gameIndex = uw.GAME_INDEX || uw.Config?.GameIndex || {};
-        const materialEntry = gameIndex.classes && gameIndex.classes[itemId];
-        if (materialEntry && materialEntry.file && typeof uw?.infoController?.onShowFrom === 'function') {
-            const classRef = uw.egret?.getDefinitionByName && uw.egret.getDefinitionByName(materialEntry.file);
-            if (classRef) {
-                uw.infoController.onShowFrom(classRef);
-                // Close the modal after navigation
-                const modal = document.getElementById('sf-ps-modal');
-                if (modal) modal.remove();
-                return;
+        const gf = uw.GF;
+        const Config = uw.Config;
+        const cfg = Config?.Store_GetItemData?.(idNum) || null;
+
+        let res = { key: 'shop', label: 'متجر', icon: '🛒', producerName: '' };
+        try {
+            if (cfg) {
+                const isCraft = Boolean(uw.CraftUtils?.canBeCraft?.(cfg));
+                let prodCfg = null;
+                const resolved = uw.SF?.ownershipFinder?.resolveProducersForItem?.(idNum, cfg, { skipPlacement: true });
+                if (resolved?.producers?.length > 0 && resolved.producers[0]?.cfg) {
+                    prodCfg = resolved.producers[0].cfg;
+                }
+                if (!prodCfg && cfg.producer) prodCfg = Config?.Store_GetItemData?.(Number(cfg.producer)) || null;
+
+                if (!prodCfg && gf?.infoModel?.getAllMachines) {
+                    const srcs = gf.infoModel.getAllMachines(cfg, false);
+                    if (Array.isArray(srcs) && srcs.length > 0 && srcs[0]) {
+                        prodCfg = srcs[0];
+                    }
+                }
+                if (prodCfg && String(prodCfg.type || '').toLowerCase() === 'products' && prodCfg.producer) {
+                    const deeper = Config?.Store_GetItemData?.(Number(prodCfg.producer));
+                    if (deeper) prodCfg = deeper;
+                }
+
+                const pType = String(prodCfg?.type || '').toLowerCase();
+                const pSub = String(prodCfg?.sub_type || '').toLowerCase();
+                const cType = String(cfg.type || '').toLowerCase();
+                const cSub = String(cfg.sub_type || '').toLowerCase();
+                const pName = String(prodCfg?.name || '');
+
+                if (pType === 'trees' || cType === 'trees') {
+                    res = { key: 'tree', label: 'شجرة', icon: '🌳', producerName: pName || String(cfg.name || '') };
+                } else if (
+                    pType === 'animals' || pType === 'ancientanimals' || pType === 'ancientanimals_instore'
+                    || cType === 'animals' || cType === 'ancientanimals' || cType === 'ancientanimals_instore'
+                ) {
+                    res = { key: 'animal', label: 'حيوان', icon: '🐄', producerName: pName || String(cfg.name || '') };
+                } else if (pType === 'seeds' || cType === 'seeds') {
+                    res = { key: 'crop', label: 'محصول', icon: '🌾', producerName: pName || String(cfg.name || '') };
+                } else if (
+                    isCraft
+                    || pType === 'gear' || pType === 'fishing'
+                    || (pType === 'buildings' && (pSub === 'working' || Boolean(prodCfg?.raw_material) || Boolean(prodCfg?.product) || Boolean(prodCfg?.crafttype)))
+                    || cType === 'gear' || cType === 'fishing'
+                    || (cType === 'buildings' && cSub === 'working')
+                    || (pType === 'decorations' && Boolean(prodCfg?.collect_mode))
+                ) {
+                    res = { key: 'machine', label: 'آلة', icon: '⚙️', producerName: pName };
+                } else if (uw.GameUtils?.isShopSaleItem?.(idNum) || cfg.buyable || Number(cfg.price) > 0) {
+                    res = { key: 'shop', label: 'متجر', icon: '🛒', producerName: '' };
+                } else if (pName) {
+                    res = { key: 'machine', label: 'آلة', icon: '⚙️', producerName: pName };
+                }
+            }
+        } catch (e) {}
+
+        this._matSourceCache.set(idNum, res);
+        return res;
+    }
+
+    _computeMaxCraftable(prod) {
+        if (!prod || !Array.isArray(prod.reqMats) || prod.reqMats.length === 0) return null;
+        const reqTotals = new Map();
+        for (const rm of prod.reqMats) {
+            const id = Number(rm.id) || 0;
+            if (!id) continue;
+            reqTotals.set(id, (reqTotals.get(id) || 0) + Math.max(1, Number(rm.qty) || 1));
+        }
+        if (reqTotals.size === 0) return null;
+        let maxCount = Infinity;
+        for (const [id, perUnit] of reqTotals.entries()) {
+            const inv = this._getIngredientInventory(id);
+            const possible = Math.floor(inv.total / perUnit);
+            if (possible < maxCount) maxCount = possible;
+        }
+        return Number.isFinite(maxCount) ? Math.max(0, maxCount) : 0;
+    }
+
+    _ensureProdSrcIndex() {
+        const uw = this._uw();
+        const cfgObj = uw.Config;
+        if (this._prodSrcIndex && this._prodSrcIndex.size > 0 && cfgObj?.isInit) return this._prodSrcIndex;
+        const idx = new Map();
+        const store = cfgObj?.Store;
+        if (!store || Object.keys(store).length === 0) {
+            return idx;
+        }
+        const addProd = (prodRaw, srcRaw) => {
+            const pId = Number(typeof prodRaw === 'object' ? (prodRaw?.id || prodRaw?.product) : prodRaw);
+            const sId = Number(srcRaw);
+            if (!pId || !sId || pId === sId) return;
+            let arr = idx.get(pId);
+            if (!arr) {
+                arr = [];
+                idx.set(pId, arr);
+            }
+            if (!arr.includes(sId)) arr.push(sId);
+        };
+        for (const k in store) {
+            const st = store[k];
+            if (!st) continue;
+            const stId = Number(st.id || k || 0);
+            if (!stId) continue;
+            if (st.product) {
+                const prods = Array.isArray(st.product) ? st.product : [st.product];
+                for (const p of prods) addProd(p, stId);
+            }
+            if (st.multi_product && typeof st.multi_product === 'object') {
+                for (const p of Object.values(st.multi_product)) addProd(p, stId);
+            }
+            if (Array.isArray(st.multi_level_tree)) {
+                for (const lv of st.multi_level_tree) addProd(lv?.product, stId);
+            }
+            if (st.type === 'products' && st.producer) {
+                addProd(stId, st.producer);
+            }
+            if (st.kind === 'Multicollectbuilding' && st.multicollectbuilding_key && this._uw().Config?.MultiCollectBuilding) {
+                const mcb = this._uw().Config.MultiCollectBuilding[st.multicollectbuilding_key];
+                if (mcb?.item_list && typeof mcb.item_list === 'object') {
+                    for (const mk in mcb.item_list) addProd(mcb.item_list[mk]?.id, stId);
+                }
+            }
+            if (st.kind === 'DropFixItemDecorations' && st.drop_item_id) {
+                addProd(st.drop_item_id, stId);
+            }
+            if (Array.isArray(st.fishtoolArr)) {
+                for (const fid of st.fishtoolArr) addProd(fid, stId);
             }
         }
-        if (typeof uw?.ControllerConst?.openMaterialSource === 'function') {
-            uw.ControllerConst.openMaterialSource(itemId);
-            // Close the modal after navigation
-            const modal = document.getElementById('sf-ps-modal');
-            if (modal) modal.remove();
-            return;
+        if (idx.size > 0 && cfgObj?.isInit) {
+            this._prodSrcIndex = idx;
         }
-        this._toast(`📍 ${itemName || `#${itemId}`} — التنقل إلى المصدر`);
+        return idx;
     }
 
-    _getMachineConfigByMaterialId(materialId) {
+    _isVoucherShopItem(itemId, itemCfg = null) {
         const uw = this._uw();
-        const machines = uw.GF?.infoModel?.getAllMachines?.();
-        if (!machines || !Array.isArray(machines)) return null;
-        for (const mo of machines) {
-            const cfg = mo.configData || uw.Config?.Store_GetItemData?.(mo.id) || {};
-            const rawMats = Array.isArray(cfg?.raw_material) ? cfg.raw_material : (cfg?.raw_material ? [cfg.raw_material] : []);
-            for (const rm of rawMats) {
-                if ((Array.isArray(rm) ? rm[0]?.id : rm?.id) === materialId) {
-                    return { mo, cfg };
+        const finder = uw.SF?.ownershipFinder;
+        if (typeof finder?._isVoucherShopItem === 'function') {
+            return finder._isVoucherShopItem(itemId, itemCfg);
+        }
+        const gf = uw.GF;
+        const Config = uw.Config;
+        const idNum = Number(itemId || 0);
+        if (!idNum) return false;
+        const cfg = itemCfg || Config?.Store_GetItemData?.(idNum) || null;
+        const nowMs = 1000 * Number(uw.ServerTime?.timestamp || Math.floor(Date.now() / 1000));
+        if (cfg?.limit_config && cfg.limit_config.start_time !== undefined && cfg.limit_config.duration !== undefined) {
+            const endMs = 1000 * Number(cfg.limit_config.start_time) + 3600 * Number(cfg.limit_config.duration) * 24 * 1000;
+            if (nowMs >= endMs) return false;
+        }
+        try {
+            if (Array.isArray(Config?.StoreShipOrder) && Config.StoreShipOrder.some(x => Number(x) === idNum)) return true;
+            const soModel = gf?.shipOrderController?.model || uw.App?.ControllerManager?.getControllerModel?.(uw.ControllerConst?.ShipOrder);
+            const cash3List = typeof soModel?.getCash3Shop === 'function'
+                ? soModel.getCash3Shop()
+                : (Array.isArray(soModel?.shipordersExtra?.shop) ? soModel.shipordersExtra.shop : null);
+            if (Array.isArray(cash3List) && cash3List.some(it => Number(typeof it === 'object' ? it?.id : it) === idNum)) return true;
+        } catch (e) {}
+        return false;
+    }
+
+    _getSrcCategoryIcon(srcCfg) {
+        const t = String(srcCfg?.type || '').toLowerCase();
+        if (t === 'trees') return '🌳';
+        if (t === 'animals' || t === 'ancientanimals' || t === 'ancientanimals_instore') return '🐄';
+        if (t === 'seeds') return '🌾';
+        if (srcCfg?.url === 'fishpond' || srcCfg?.kind === 'fishpond') return '🎣';
+        return '⚙️';
+    }
+
+    _getMaterialSources(itemId, itemName = '') {
+        const uw = this._uw();
+        const gf = uw.GF;
+        const Config = uw.Config;
+        const idNum = Number(itemId) || 0;
+        if (!idNum) return [];
+
+        const finder = uw.SF?.ownershipFinder;
+        const cfg = Config?.Store_GetItemData?.(idNum) || null;
+        const infoModel = gf?.infoModel || uw.App?.ControllerManager?.getControllerModel?.(uw.ControllerConst?.Info);
+        const jumpType = uw.InfoGoToType || {};
+        const lm = gf?.loginModel;
+        const curScene = Number(lm?.AppData?.scene_select ?? 0);
+        const epoch = finder?._placementEpoch || 0;
+        const now = Date.now();
+        if (!this._matSourcesListCache) this._matSourcesListCache = new Map();
+        const cacheKey = `${curScene}:${idNum}`;
+        const cachedList = this._matSourcesListCache.get(cacheKey);
+        if (cachedList && cachedList.epoch === epoch && (now - cachedList.ts) < 2000) {
+            return cachedList.options;
+        }
+        const resolvedName = itemName || this._getItemName(idNum);
+
+        const options = [];
+        const seenSigs = new Set();
+        const addOpt = (opt) => {
+            if (!opt || !opt.sig || seenSigs.has(opt.sig)) return;
+            seenSigs.add(opt.sig);
+            options.push(opt);
+        };
+
+        try {
+            const resolved = finder?.resolveProducersForItem?.(idNum, cfg, { skipInfoModel: true });
+
+            // 1. Direct craftable items (Kitchen / Workshop / BeautyShop / etc.)
+            if (cfg && uw.CraftUtils?.canBeCraft?.(cfg) && typeof uw.CraftUtils?.craftHandler === 'function') {
+                let craftName = 'ورشة التصنيع';
+                try {
+                    const txtKey = uw.CraftUtils.getCraftTxt?.(cfg);
+                    const loc = txtKey && uw.Language?.GetString?.(txtKey);
+                    if (loc && loc !== txtKey) craftName = loc;
+                } catch (e) {}
+                const craftOnCurFarm = Boolean(resolved?.producers?.some(p => p.isCraftBuilding && p.onCurrentFarm));
+                const craftOwned = Boolean(resolved?.producers?.some(p => p.isCraftBuilding && p.own?.isOwned));
+                addOpt({
+                    sig: `craft:${idNum}`,
+                    kind: 'craft',
+                    targetId: idNum,
+                    icon: '🍳',
+                    label: resolvedName,
+                    subLabel: craftName,
+                    priority: craftOnCurFarm ? 11 : (craftOwned ? 22 : 42)
+                });
+            }
+
+            // 2. Collect all candidate producer configs (Unified OwnershipFinder + InfoModel + ShopModel + Store + MakerSiblings)
+            const candMap = new Map();
+            const addCand = (srcObj) => {
+                if (!srcObj) return;
+                const sid = Number(srcObj.id || 0);
+                if (sid > 0) {
+                    if (!candMap.has(sid)) candMap.set(sid, srcObj);
+                } else if (srcObj.url && !candMap.has(srcObj.url)) {
+                    candMap.set(srcObj.url, srcObj);
+                }
+            };
+
+            if (resolved?.producers?.length) {
+                for (const p of resolved.producers) {
+                    addCand(p.cfg || Config?.Store_GetItemData?.(p.id));
+                }
+            }
+            if (cfg && infoModel && typeof infoModel.getAllMachines === 'function') {
+                const mList = infoModel.getAllMachines(cfg, false) || [];
+                for (const m of mList) addCand(m);
+            }
+            const shopProds = infoModel?.shopModel?.producers?.[idNum];
+            if (Array.isArray(shopProds)) {
+                for (const pid of shopProds) {
+                    const c = Config?.Store_GetItemData?.(Number(pid));
+                    if (c) addCand(c);
+                }
+            }
+            if (cfg?.producer) {
+                const pc = Config?.Store_GetItemData?.(Number(cfg.producer));
+                if (pc) addCand(pc);
+            }
+            const revList = this._ensureProdSrcIndex().get(idNum);
+            if (Array.isArray(revList)) {
+                for (const pid of revList) {
+                    const c = Config?.Store_GetItemData?.(pid);
+                    if (c) addCand(c);
+                }
+            }
+            // Expand MakerSiblings for every candidate producer
+            if (Config?.MakerSiblings) {
+                for (const sid of Array.from(candMap.keys())) {
+                    if (typeof sid !== 'number') continue;
+                    const sibs = Config.MakerSiblings[sid] || Config.MakerSiblings[String(sid)];
+                    if (!Array.isArray(sibs)) continue;
+                    for (const sRaw of sibs) {
+                        const sCfg = Config.Store_GetItemData?.(Number(sRaw));
+                        if (sCfg && (!finder?._producerOutputsItem || finder._producerOutputsItem(sCfg, idNum))) {
+                            addCand(sCfg);
+                        }
+                    }
+                }
+            }
+            if (candMap.size === 0 && cfg) addCand(cfg);
+
+            const candArr = Array.from(candMap.values());
+            const idCands = candArr.filter(c => Number(c?.id || 0) > 0);
+            if (infoModel && typeof infoModel.dealGoToParam === 'function' && idCands.length > 0) {
+                try {
+                    infoModel.dealGoToParam(idCands, uw.InfoGoToBtnSize?.SMALL ?? uw.InfoGoToBtnSize?.BIG ?? 'Big');
+                } catch (e) {}
+            }
+
+            const warehouseWheres = new Set(['wareHouse', 'treeHouse', 'aquaWareHouse', 'decorationHouse', 'resolveHouse', 'shopStreet']);
+
+            for (const src of candArr) {
+                const srcId = Number(src?.id || 0);
+                const srcName = src?.name || (srcId ? this._getItemName(srcId) : resolvedName);
+                const srcIcon = this._getSrcCategoryIcon(src);
+
+                if (!srcId) {
+                    if (src?.url === 'Aquarium_building') {
+                        addOpt({
+                            sig: 'aquarium',
+                            kind: 'info_from',
+                            targetId: idNum,
+                            icon: '🐠',
+                            label: srcName || 'حوض السمك',
+                            subLabel: 'مصدر اللعبة',
+                            priority: 26
+                        });
+                    }
+                    continue;
+                }
+
+                // Direct unified placement inspection (Current Farm Map 10 -> Current House/CZ 11 -> Other Farm 20-21 -> Warehouse 30-31 -> GiftBox 35)
+                if (typeof finder?._getEntityPlacements === 'function') {
+                    const placements = finder._getEntityPlacements(srcId);
+                    for (const pl of placements) {
+                        if (pl.tier === 'current_map' || pl.tier === 'current_house' || pl.tier === 'other_map' || pl.tier === 'other_house') {
+                            addOpt({
+                                sig: `find:${pl.id}:${pl.tier}:${pl.sceneId}`,
+                                kind: 'placement',
+                                placement: pl,
+                                targetId: pl.id,
+                                icon: srcIcon,
+                                label: srcName,
+                                subLabel: pl.tier === 'current_map'
+                                    ? 'في المزرعة الحالية'
+                                    : (pl.tier === 'current_house' ? 'في مبنى بالمزرعة الحالية' : 'في مزرعة أخرى'),
+                                priority: pl.prio
+                            });
+                        } else if (pl.tier === 'warehouse' || pl.tier === 'treehouse') {
+                            addOpt({
+                                sig: `wh:${pl.id}:${pl.where}`,
+                                kind: 'placement',
+                                placement: pl,
+                                targetId: pl.id,
+                                icon: '📦',
+                                label: srcName,
+                                subLabel: 'في المستودع',
+                                priority: pl.prio
+                            });
+                        } else if (pl.tier === 'giftbox') {
+                            addOpt({
+                                sig: `gift:${pl.id}`,
+                                kind: 'gift',
+                                targetId: pl.id,
+                                icon: '🎁',
+                                label: srcName,
+                                subLabel: 'صندوق الهدايا',
+                                priority: pl.prio
+                            });
+                        }
+                    }
+                }
+
+                const params = Array.isArray(infoModel?.gotoParam?.[srcId]) ? infoModel.gotoParam[srcId] : [];
+                let hasFindIt = false;
+                let hasShop = false;
+                let hasGift = false;
+                let hasVoucherShop = false;
+
+                for (const p of params) {
+                    if (!p || p.type === jumpType.NoJump) continue;
+                    const targetObjId = Number(p.otherParam?.data?.id || p.otherParam?.id || srcId);
+
+                    if (p.type === jumpType.FindIt) {
+                        hasFindIt = true;
+                        const where = String(p.otherParam?.where || '');
+                        const isWarehouse = warehouseWheres.has(where);
+                        const inHouse = !isWarehouse && Boolean(p.otherParam && (p.otherParam.hasOwnProperty?.('houseData') || p.otherParam.houseData));
+                        const onCurScene = Boolean(p.otherParam && (p.otherParam.sceneId == null || p.otherParam.sceneId == curScene));
+                        const prio = isWarehouse
+                            ? (onCurScene ? 30 : 31)
+                            : (onCurScene ? (inHouse ? 11 : 10) : (inHouse ? 21 : 20));
+                        const subLbl = isWarehouse
+                            ? 'في المستودع'
+                            : (onCurScene ? (inHouse ? 'في البيت المخصص' : 'في المزرعة الحالية') : 'في مزرعة أخرى');
+                        addOpt({
+                            sig: `find:${targetObjId}:${isWarehouse ? 'wh' : (inHouse ? 'house' : 'map')}:${p.otherParam?.sceneId ?? curScene}`,
+                            kind: 'goto_btn',
+                            jumpBtn: p,
+                            targetId: targetObjId,
+                            icon: isWarehouse ? '📦' : srcIcon,
+                            label: srcName,
+                            subLabel: subLbl,
+                            priority: prio
+                        });
+                    } else if (p.type === jumpType.Craft) {
+                        addOpt({
+                            sig: `craft:${idNum}`,
+                            kind: 'craft',
+                            targetId: idNum,
+                            icon: '🍳',
+                            label: srcName,
+                            subLabel: p.btnLabel || 'تصنيع',
+                            priority: 42
+                        });
+                    } else if (p.type === jumpType.Gift) {
+                        hasGift = true;
+                        addOpt({
+                            sig: `gift:${srcId}`,
+                            kind: 'gift',
+                            targetId: srcId,
+                            icon: '🎁',
+                            label: srcName,
+                            subLabel: 'صندوق الهدايا',
+                            priority: 35
+                        });
+                    } else if (p.type === jumpType.Shop) {
+                        hasShop = true;
+                        addOpt({
+                            sig: `shop:${srcId}`,
+                            kind: 'shop',
+                            targetId: srcId,
+                            icon: '🛒',
+                            label: srcName,
+                            subLabel: 'متجر اللعبة',
+                            priority: 50
+                        });
+                    } else if (jumpType.VoucherShop !== undefined && p.type === jumpType.VoucherShop) {
+                        hasVoucherShop = true;
+                        addOpt({
+                            sig: `vshop:${srcId}`,
+                            kind: 'voucher_shop',
+                            targetId: srcId,
+                            icon: '🎟️',
+                            label: srcName,
+                            subLabel: 'متجر قسائم السيارة',
+                            priority: hasFindIt ? 54 : 52
+                        });
+                    } else if (p.type === jumpType.FishPond) {
+                        addOpt({
+                            sig: `fishpond:${srcId}`,
+                            kind: 'goto_btn',
+                            jumpBtn: p,
+                            targetId: srcId,
+                            icon: '🎣',
+                            label: srcName || 'بركة الصيد',
+                            subLabel: p.btnLabel || 'بركة الصيد',
+                            priority: 25
+                        });
+                    } else {
+                        addOpt({
+                            sig: `gbtn:${p.type}:${targetObjId}`,
+                            kind: 'goto_btn',
+                            jumpBtn: p,
+                            targetId: targetObjId,
+                            icon: '🎯',
+                            label: srcName,
+                            subLabel: p.btnLabel || 'مصدر متاح',
+                            priority: Math.max(45, Number(p.priority) || 45)
+                        });
+                    }
+                }
+
+                // Independent GiftBox & Shop checks for producer (dealGoToParam stops after FindIt)
+                if (!hasGift && Number(lm?.getGiftsNumById?.(srcId) || 0) > 0) {
+                    addOpt({
+                        sig: `gift:${srcId}`,
+                        kind: 'gift',
+                        targetId: srcId,
+                        icon: '🎁',
+                        label: srcName,
+                        subLabel: 'صندوق الهدايا',
+                        priority: 35
+                    });
+                }
+                if (!hasShop && uw.GameUtils?.isShopSaleItem?.(srcId)) {
+                    addOpt({
+                        sig: `shop:${srcId}`,
+                        kind: 'shop',
+                        targetId: srcId,
+                        icon: '🛒',
+                        label: srcName,
+                        subLabel: 'متجر اللعبة',
+                        priority: hasFindIt ? 52 : 50
+                    });
+                }
+                if (!hasVoucherShop && this._isVoucherShopItem(srcId, src)) {
+                    addOpt({
+                        sig: `vshop:${srcId}`,
+                        kind: 'voucher_shop',
+                        targetId: srcId,
+                        icon: '🎟️',
+                        label: srcName,
+                        subLabel: 'متجر قسائم السيارة',
+                        priority: hasFindIt ? 54 : 52
+                    });
+                }
+            }
+
+            // 3. Direct GiftBox / Shop / Car Voucher Shop checks for the ingredient item itself
+            if (Number(lm?.getGiftsNumById?.(idNum) || 0) > 0) {
+                addOpt({
+                    sig: `gift:${idNum}`,
+                    kind: 'gift',
+                    targetId: idNum,
+                    icon: '🎁',
+                    label: resolvedName,
+                    subLabel: 'صندوق الهدايا',
+                    priority: 34
+                });
+            }
+            if (uw.GameUtils?.isShopSaleItem?.(idNum)) {
+                addOpt({
+                    sig: `shop:${idNum}`,
+                    kind: 'shop',
+                    targetId: idNum,
+                    icon: '🛒',
+                    label: resolvedName,
+                    subLabel: 'شراء مباشر من المتجر',
+                    priority: 49
+                });
+            }
+            if (this._isVoucherShopItem(idNum, cfg)) {
+                addOpt({
+                    sig: `vshop:${idNum}`,
+                    kind: 'voucher_shop',
+                    targetId: idNum,
+                    icon: '🎟️',
+                    label: resolvedName,
+                    subLabel: 'متجر قسائم السيارة',
+                    priority: 51
+                });
+            }
+        } catch (e) {}
+
+        options.sort((a, b) => (a.priority - b.priority));
+        this._matSourcesListCache.set(cacheKey, { epoch, ts: now, options });
+        return options;
+    }
+
+    _executeMaterialSourceJump(opt, itemId, itemName = '', modal = null) {
+        const uw = this._uw();
+        const gf = uw.GF;
+        const idNum = Number(itemId) || 0;
+        const jumpType = uw.InfoGoToType || {};
+        const finishJump = () => this._closeUiForNavigation(modal);
+
+        try {
+            if (!opt) return false;
+            if (opt.kind === 'placement' && opt.placement && uw.SF?.ownershipFinder?._navigateToPlacement) {
+                finishJump();
+                return uw.SF.ownershipFinder._navigateToPlacement(opt.placement, opt.label || itemName);
+            }
+            if (opt.kind === 'craft') {
+                finishJump();
+                uw.CraftUtils?.craftHandler?.(opt.targetId || idNum);
+                return true;
+            }
+            if (opt.kind === 'gift') {
+                finishJump();
+                uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.GiftBox, uw.GiftBoxConst.OPEN, { id: opt.targetId });
+                return true;
+            }
+            if (opt.kind === 'shop') {
+                finishJump();
+                uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.Shop, uw.ShopConst.OPEN, { id: opt.targetId });
+                return true;
+            }
+            if (opt.kind === 'voucher_shop') {
+                finishJump();
+                uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.ShipOrder, uw.ShipOrderConst.OPEN_SHOP, { id: opt.targetId });
+                return true;
+            }
+            if (opt.kind === 'info_from') {
+                finishJump();
+                gf?.infoController?.onShowFrom?.(idNum);
+                return true;
+            }
+            if (opt.kind === 'goto_btn' && opt.jumpBtn) {
+                const btn = opt.jumpBtn;
+                if (
+                    btn.type === jumpType.FindIt
+                    && btn.otherParam
+                    && !btn.otherParam.hasOwnProperty?.('houseData')
+                    && btn.otherParam.data
+                    && btn.otherParam.sceneId == gf?.loginModel?.AppData?.scene_select
+                ) {
+                    finishJump();
+                    const jumpPayload = { id: opt.targetId };
+                    if (btn.otherParam.data.x !== undefined && btn.otherParam.data.y !== undefined) {
+                        jumpPayload.grid_x = btn.otherParam.data.x;
+                        jumpPayload.grid_y = btn.otherParam.data.y;
+                    }
+                    uw.App?.ControllerManager?.applyFunc?.(uw.ControllerConst.Game, uw.GameConst.JUMP_TO_MAPOBJECT, jumpPayload);
+                    return true;
+                }
+                if (gf?.infoController && typeof gf.infoController.infoJumpHandler === 'function') {
+                    finishJump();
+                    const jumpId = btn.type === jumpType.Craft ? idNum : opt.targetId;
+                    gf.infoController.infoJumpHandler(btn, jumpId);
+                    return true;
+                }
+            }
+        } catch (e) {}
+
+        this._toast(`📍 تعذر الانتقال لمصدر ${itemName || `#${idNum}`}`);
+        return false;
+    }
+
+    _showSourcePopover(itemId, itemName, sources, modal, anchorBtn) {
+        const box = modal?.querySelector?.('.sf-ps-mbox');
+        if (!box || !anchorBtn) return;
+
+        const prevPop = box.querySelector('.sf-ps-srcpop');
+        const wasSame = prevPop && prevPop.dataset.itemId === String(itemId);
+        if (prevPop) prevPop.remove();
+        if (wasSame) return;
+
+        const pop = document.createElement('div');
+        pop.className = 'sf-ps-srcpop';
+        pop.dataset.itemId = String(itemId);
+
+        const popHead = document.createElement('div');
+        popHead.className = 'sf-ps-srcpop-head';
+        const title = document.createElement('span');
+        title.textContent = `مصادر ${itemName || `#${itemId}`} (${sources.length})`;
+        const clsBtn = document.createElement('button');
+        clsBtn.type = 'button';
+        clsBtn.className = 'sf-ps-srcpop-x';
+        clsBtn.textContent = '✕';
+        clsBtn.onclick = (ev) => {
+            ev.stopPropagation();
+            pop.remove();
+        };
+        popHead.appendChild(title);
+        popHead.appendChild(clsBtn);
+        pop.appendChild(popHead);
+
+        const list = document.createElement('div');
+        list.className = 'sf-ps-srcpop-list';
+        const frag = document.createDocumentFragment();
+        for (const src of sources) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'sf-ps-srcpop-item';
+
+            const left = document.createElement('span');
+            left.className = 'sf-ps-srcpop-l';
+            const ico = document.createElement('span');
+            ico.textContent = src.icon || '📍';
+            const lbl = document.createElement('span');
+            lbl.className = 'sf-ps-srcpop-name';
+            lbl.textContent = src.label;
+            left.appendChild(ico);
+            left.appendChild(lbl);
+
+            const tag = document.createElement('span');
+            tag.className = `sf-ps-srcpop-tag ${src.kind || ''}`;
+            tag.textContent = src.subLabel;
+
+            btn.appendChild(left);
+            btn.appendChild(tag);
+            btn.onclick = (ev) => {
+                ev.stopPropagation();
+                pop.remove();
+                this._executeMaterialSourceJump(src, itemId, itemName, modal);
+            };
+            frag.appendChild(btn);
+        }
+        list.appendChild(frag);
+        pop.appendChild(list);
+        box.appendChild(pop);
+
+        // Single click-time positioning relative to modal box (never in a loop)
+        const boxRect = box.getBoundingClientRect();
+        const btnRect = anchorBtn.getBoundingClientRect();
+        const topSpace = btnRect.top - boxRect.top;
+        const botSpace = boxRect.bottom - btnRect.bottom;
+        const leftRel = Math.max(8, Math.min(boxRect.width - 250, btnRect.left - boxRect.left));
+        pop.style.left = `${Math.round(leftRel)}px`;
+        if (botSpace >= 170 || botSpace >= topSpace) {
+            pop.style.top = `${Math.round(btnRect.bottom - boxRect.top + 4)}px`;
+            pop.style.bottom = 'auto';
+        } else {
+            pop.style.bottom = `${Math.round(boxRect.bottom - btnRect.top + 4)}px`;
+            pop.style.top = 'auto';
+        }
+
+        const onOutside = (ev) => {
+            if (!pop.isConnected) {
+                modal.removeEventListener('click', onOutside, true);
+                return;
+            }
+            if (!pop.contains(ev.target) && ev.target !== anchorBtn) {
+                pop.remove();
+                modal.removeEventListener('click', onOutside, true);
+            }
+        };
+        modal.addEventListener('click', onOutside, true);
+    }
+
+    _findPlacedSourceOnCurrentFarm(itemId, cfg, infoModel) {
+        const uw = this._uw();
+        const gf = uw.GF;
+        const idNum = Number(itemId) || 0;
+        if (!idNum) return null;
+
+        const seedType = uw.Config_Store$Type?.Seeds || 'seeds';
+        if (cfg && cfg.type === seedType) return null;
+
+        if (typeof uw.SF?.ownershipFinder?.findPlacedSourceOnCurrentFarm === 'function') {
+            const unified = uw.SF.ownershipFinder.findPlacedSourceOnCurrentFarm(idNum, cfg);
+            if (unified) return unified;
+        }
+
+        const rawProducers = [];
+        const pushRaw = (raw) => {
+            const pid = Number(raw || 0);
+            if (pid > 0 && !rawProducers.includes(pid)) rawProducers.push(pid);
+        };
+
+        try {
+            const mList = cfg && infoModel?.getAllMachines ? infoModel.getAllMachines(cfg, false) : null;
+            if (Array.isArray(mList)) {
+                for (const m of mList) pushRaw(m?.id);
+            }
+        } catch (e) {}
+        try {
+            const shopProds = infoModel?.shopModel?.producers?.[idNum];
+            if (Array.isArray(shopProds)) {
+                for (const pid of shopProds) pushRaw(pid);
+            }
+        } catch (e) {}
+        if (cfg?.producer) pushRaw(cfg.producer);
+        try {
+            const revList = this._ensureProdSrcIndex().get(idNum);
+            if (Array.isArray(revList)) {
+                for (const pid of revList) pushRaw(pid);
+            }
+        } catch (e) {}
+
+        const primaryIds = [];
+        let hasSeedProducer = false;
+        for (const pid of rawProducers) {
+            const pCfg = uw.Config?.Store_GetItemData?.(pid);
+            if (pCfg && pCfg.type === seedType) {
+                hasSeedProducer = true;
+                continue;
+            }
+            if (!primaryIds.includes(pid)) primaryIds.push(pid);
+        }
+
+        if (primaryIds.length === 0) {
+            if (hasSeedProducer) return null;
+            if (cfg?.map_object) primaryIds.push(idNum);
+            else return null;
+        }
+
+        const searchIds = [];
+        const seenIds = new Set();
+        const addSearchId = (raw) => {
+            const sid = Number(raw || 0);
+            if (sid > 0 && !seenIds.has(sid)) {
+                seenIds.add(sid);
+                searchIds.push(sid);
+            }
+        };
+        for (const pid of primaryIds) addSearchId(pid);
+        const siblingsMap = uw.Config?.MakerSiblings;
+        if (siblingsMap) {
+            for (const pid of primaryIds) {
+                const sibs = siblingsMap[String(pid)];
+                if (Array.isArray(sibs)) {
+                    for (const s of sibs) addSearchId(s);
                 }
             }
         }
+
+        const pickBestMO = (list) => {
+            if (!Array.isArray(list) || list.length === 0) return null;
+            let fallbackMo = null;
+            for (const mo of list) {
+                if (!mo || mo.isDestroyed) continue;
+                if (!mo.is_under_construction?.()) return mo;
+                if (!fallbackMo) fallbackMo = mo;
+            }
+            return fallbackMo;
+        };
+
+        for (const sid of searchIds) {
+            const mo = pickBestMO(uw.GameGridData?.getMOList?.(sid));
+            if (mo) return { type: 'mo', mo, sourceId: sid };
+        }
+
+        const curScene = Number(gf?.loginModel?.AppData?.scene_select ?? 0);
+        const activeHouses = new Set(['animalHouse', 'birdHouse', 'machineHouse', 'collectHouse', 'beeHouse', 'treeHaven']);
+        for (const sid of searchIds) {
+            let entries = null;
+            try {
+                entries = uw.NewObjectInfoManager?.getObjectInfoScene?.(sid, curScene);
+            } catch (e) {}
+            if (!Array.isArray(entries) || entries.length === 0) continue;
+
+            for (const entry of entries) {
+                if (!entry) continue;
+                if (entry.where === 'map' && entry.data) {
+                    const moList = uw.GameGridData?.getMOList?.(Number(entry.data.id || sid));
+                    if (Array.isArray(moList)) {
+                        const exact = moList.find(m => m && !m.isDestroyed && m.grid_x == entry.data.x && m.grid_y == entry.data.y);
+                        const mo = exact || pickBestMO(moList);
+                        if (mo) return { type: 'mo', mo, sourceId: sid };
+                    }
+                } else if (activeHouses.has(entry.where) && entry.houseData) {
+                    const wid = entry.houseData.wid;
+                    const hid = Number(entry.houseData.id || 0);
+                    if (hid > 0) {
+                        const hList = uw.GameGridData?.getMOList?.(hid);
+                        if (Array.isArray(hList)) {
+                            const hMo = hList.find(m => m && !m.isDestroyed && (wid === undefined || m.wid == wid)) || pickBestMO(hList);
+                            if (hMo) return { type: 'mo', mo: hMo, sourceId: sid };
+                        }
+                    }
+                    if (entry.where === 'machineHouse' && curScene === Number(uw.FarmScene?.SCENE_MAIN ?? 0)) {
+                        try {
+                            const czModel = uw.App?.ControllerManager?.getControllerModel?.(uw.ControllerConst?.CommercialZone);
+                            const czHouses = czModel?.czHouses;
+                            if (Array.isArray(czHouses)) {
+                                const czMo = czHouses.find(c => c && !c.isDestroyed && (wid !== undefined ? c.wid == wid : c.items?.some(it => Number(it?.id) === sid)));
+                                if (czMo) return { type: 'cz', mo: czMo, sourceId: sid };
+                            }
+                        } catch (e) {}
+                    }
+                }
+            }
+        }
+
         return null;
+    }
+
+    _focusFarmMapObject(found, modal = null) {
+        if (!found || !found.mo) return false;
+        const uw = this._uw();
+        const gf = uw.GF;
+        const mo = found.mo;
+
+        this._closeUiForNavigation(modal);
+        try { gf?.gameController?.gameUIView?.closeAll?.(); } catch (e) {}
+
+        if (found.type === 'cz' || mo.fromCZ) {
+            if (uw.App?.ControllerManager && uw.ControllerConst?.Game !== undefined && uw.GameConst?.FIND_MAPOBJECT_BY_SEARCH !== undefined) {
+                uw.App.ControllerManager.applyFunc(uw.ControllerConst.Game, uw.GameConst.FIND_MAPOBJECT_BY_SEARCH, mo);
+                return true;
+            }
+            if (typeof gf?.gameController?.onFindMapobjectBySearch === 'function') {
+                gf.gameController.onFindMapobjectBySearch(mo);
+                return true;
+            }
+        }
+
+        try {
+            const treeCls = uw.Tree;
+            if (mo.greenhouse && (!treeCls || mo instanceof treeCls)) {
+                mo.greenhouse.showGreenhouseGrid?.();
+                mo.setHide?.(false);
+            } else {
+                gf?.gameController?.hideGreenhouseGrid?.();
+            }
+        } catch (e) {}
+
+        const gv = gf?.gameController?.gameView || uw.App?.ViewManager?.getView?.(uw.ViewConst?.Game);
+        if (gv && gv.content && typeof gv.cameraMoveToMapObject3 === 'function') {
+            gv.cameraMoveToMapObject3(mo);
+            return true;
+        }
+        if (uw.App?.ControllerManager && uw.ControllerConst?.Game !== undefined && uw.GameConst?.FIND_MAPOBJECT_BY_SEARCH !== undefined) {
+            uw.App.ControllerManager.applyFunc(uw.ControllerConst.Game, uw.GameConst.FIND_MAPOBJECT_BY_SEARCH, mo);
+            return true;
+        }
+        return false;
+    }
+
+    _openMaterialSearch(itemId, itemName = '', modal = null) {
+        const uw = this._uw();
+        const gf = uw.GF;
+        const idNum = Number(itemId) || 0;
+        if (!idNum) return;
+
+        try {
+            const cfg = uw.Config?.Store_GetItemData?.(idNum) || null;
+            const targetFromId = (cfg && cfg.type === (uw.Config_Store$Type?.Seeds || 'seeds') && uw.NumberUtils?.isRealNum?.(cfg.product))
+                ? (Number(cfg.product) || idNum)
+                : idNum;
+            const infoModel = gf?.infoModel || uw.App?.ControllerManager?.getControllerModel?.(uw.ControllerConst?.Info);
+            const targetCfg = uw.Config?.Store_GetItemData?.(targetFromId) || cfg;
+
+            // Priority 1: Focus camera directly if ANY source/variant is placed on the current farm
+            const placedOnFarm = this._findPlacedSourceOnCurrentFarm(idNum, cfg, infoModel);
+            if (placedOnFarm && this._focusFarmMapObject(placedOnFarm, modal)) {
+                return;
+            }
+
+            // Priority 2: Unified Global Source Finder (Current Farm House -> Other Farms -> Warehouse -> GiftBox -> Craft -> Shop)
+            if (typeof uw.SF?.ownershipFinder?.locateItemSource === 'function') {
+                this._closeUiForNavigation(modal);
+                if (uw.SF.ownershipFinder.locateItemSource(idNum, itemName, cfg)) {
+                    return;
+                }
+            }
+
+            let hasFrom = false;
+            try {
+                const machines = targetCfg && infoModel?.getAllMachines ? infoModel.getAllMachines(targetCfg, false) : null;
+                hasFrom = Array.isArray(machines) && machines.length > 0;
+            } catch (e) {}
+
+            if (hasFrom) {
+                this._closeUiForNavigation(modal);
+                if (uw.App?.ControllerManager && uw.ControllerConst?.Info !== undefined && uw.InfoConst?.SHOW_FROM !== undefined) {
+                    uw.App.ControllerManager.applyFunc(uw.ControllerConst.Info, uw.InfoConst.SHOW_FROM, targetFromId);
+                    return;
+                }
+                if (typeof gf?.infoController?.onShowFrom === 'function') {
+                    gf.infoController.onShowFrom(targetFromId);
+                    return;
+                }
+            }
+
+            if (infoModel?.canShowShopInfo?.(idNum)) {
+                this._closeUiForNavigation(modal);
+                if (uw.App?.ControllerManager && uw.ControllerConst?.Info !== undefined && uw.InfoConst?.SHOW_INFO !== undefined) {
+                    uw.App.ControllerManager.applyFunc(uw.ControllerConst.Info, uw.InfoConst.SHOW_INFO, idNum);
+                    return;
+                }
+                if (typeof gf?.infoController?.onShowInfo === 'function') {
+                    gf.infoController.onShowInfo(idNum);
+                    return;
+                }
+            }
+
+            if (uw.GameUtils?.isShopSaleItem?.(idNum) && uw.ControllerConst?.Shop !== undefined && uw.ShopConst?.OPEN !== undefined) {
+                this._closeUiForNavigation(modal);
+                uw.App.ControllerManager.applyFunc(uw.ControllerConst.Shop, uw.ShopConst.OPEN, { id: idNum });
+                return;
+            }
+            if (this._isVoucherShopItem(idNum, cfg) && uw.ControllerConst?.ShipOrder !== undefined && uw.ShipOrderConst?.OPEN_SHOP !== undefined) {
+                this._closeUiForNavigation(modal);
+                uw.App.ControllerManager.applyFunc(uw.ControllerConst.ShipOrder, uw.ShipOrderConst.OPEN_SHOP, { id: idNum });
+                return;
+            }
+        } catch (e) {}
+
+        this._toast(`📍 تعذر العثور على مصدر مباشر لـ ${itemName || `#${idNum}`}`);
     }
 
     _normalizeQueue(rawQueue, fallbackProdIdx = 0, fallbackTarget = 0, fallbackDone = 0) {
@@ -28328,43 +30409,88 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             .sf-ps-footer { display:flex; gap:8px; }
             .sf-ps-empty { text-align:center; color:#94a3b8; padding:28px 10px; font-size:13px; }
             #sf-ps-modal { position:fixed; inset:0; z-index:2200000; background:rgba(10,14,22,0.82); display:flex; align-items:center; justify-content:center; direction:rtl; font-family:Tahoma,Arial,sans-serif; }
-            .sf-ps-mbox { width:92%; max-width:390px; max-height:90vh; display:flex; flex-direction:column; background:#0f172a; border:1px solid #334155; border-radius:12px; overflow:hidden; color:#f8fafc; }
+            .sf-ps-mbox { position:relative; width:94%; max-width:580px; max-height:92vh; display:flex; flex-direction:column; background:#0f172a; border:1px solid #334155; border-radius:12px; overflow:hidden; color:#f8fafc; }
             .sf-ps-mhead { background:#1e293b; padding:11px 14px; display:flex; align-items:center; justify-content:space-between; border-bottom:1px solid #334155; flex-shrink:0; }
             .sf-ps-mclose { background:#334155; color:#fca5a5; border:none; border-radius:6px; width:26px; height:24px; font-weight:700; cursor:pointer; }
-            .sf-ps-mbody { padding:14px; display:flex; flex-direction:column; gap:10px; overflow-y:auto; }
+            .sf-ps-mbody { padding:12px 14px; display:flex; flex-direction:column; gap:10px; overflow-y:auto; }
             .sf-ps-mlbl { display:block; font-size:12px; font-weight:700; color:#cbd5e1; margin-bottom:4px; }
             .sf-ps-msel { width:100%; padding:8px; border-radius:8px; border:1px solid #475569; background:#1e293b; color:#fff; font-size:13px; font-weight:700; }
-            .sf-ps-psearch { width:100%; box-sizing:border-box; padding:6px 9px; border-radius:7px; border:1px solid #334155; background:#0f172a; color:#f8fafc; font-size:12px; margin-bottom:5px; }
-            .sf-ps-plist { max-height:175px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; margin-bottom:6px; }
-            .sf-ps-pitem { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; text-align:right; padding:6px 8px; border-radius:8px; border:1px solid #334155; background:#1e293b; color:#f8fafc; cursor:pointer; box-sizing:border-box; }
+            .sf-ps-ptoolbar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:6px; }
+            .sf-ps-psearch { flex:1; min-width:140px; box-sizing:border-box; padding:6px 9px; border-radius:7px; border:1px solid #334155; background:#0f172a; color:#f8fafc; font-size:12px; }
+            .sf-ps-pfilters { display:flex; gap:4px; background:#0f172a; padding:3px; border-radius:7px; border:1px solid #334155; flex-shrink:0; }
+            .sf-ps-pfilter { padding:4px 8px; border:none; border-radius:5px; background:transparent; color:#94a3b8; font-size:11px; font-weight:700; cursor:pointer; white-space:nowrap; }
+            .sf-ps-pfilter.active { background:#2563eb; color:#fff; }
+            .sf-ps-plist { max-height:272px; overflow-y:auto; display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); grid-auto-rows:1fr; align-items:stretch; gap:7px; margin-bottom:7px; padding:2px; }
+            @media (max-width:460px) { .sf-ps-plist { grid-template-columns:repeat(3, minmax(0, 1fr)); } }
+            .sf-ps-pempty { grid-column:1 / -1; text-align:center; color:#94a3b8; font-size:11.5px; padding:12px 6px; background:#0f172a; border:1px dashed #334155; border-radius:7px; }
+            .sf-ps-pitem { display:flex; flex-direction:column; align-items:center; justify-content:flex-start; gap:5px; width:100%; height:100%; text-align:center; padding:8px 6px; border-radius:9px; border:1px solid #2b3852; background:#172033; color:#f8fafc; cursor:pointer; box-sizing:border-box; min-width:0; }
             .sf-ps-pitem.active { border-color:#3b82f6; background:#172554; }
-            .sf-ps-pitem-l { display:flex; align-items:center; gap:8px; min-width:0; flex:1; }
-            .sf-ps-pimg { width:32px; height:32px; border-radius:6px; object-fit:contain; background:#0f172a; border:1px solid #334155; flex-shrink:0; }
-            .sf-ps-pname { font-size:12.5px; font-weight:700; color:#f8fafc; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-            .sf-ps-pstock { font-size:11.5px; font-weight:700; color:#93c5fd; background:#0f172a; border:1px solid #334155; border-radius:6px; padding:2px 7px; flex-shrink:0; }
-            .sf-ps-mmat { font-size:11.5px; color:#cbd5e1; background:#1e293b; border:1px solid #334155; border-radius:8px; padding:7px 9px; display:flex; flex-direction:column; gap:6px; }
-            .sf-ps-mmat-head { font-size:11.5px; font-weight:700; color:#93c5fd; }
-            .sf-ps-mat-row { display:flex; align-items:center; justify-content:space-between; gap:7px; background:#0f172a; border:1px solid #1e293b; border-radius:6px; padding:4px 7px; }
-            .sf-ps-mat-l { display:flex; align-items:center; gap:7px; min-width:0; flex:1; }
-            .sf-ps-mat-img { width:24px; height:24px; border-radius:5px; object-fit:contain; background:#1e293b; border:1px solid #334155; flex-shrink:0; }
-            .sf-ps-mat-txt { font-size:11.5px; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-            .sf-ps-mat-find { padding:3px 7px; border-radius:5px; border:1px solid #334155; background:#1e293b; color:#38bdf8; font-size:11px; font-weight:700; cursor:pointer; flex-shrink:0; }
+            .sf-ps-pimg { width:38px; height:38px; border-radius:8px; object-fit:contain; background:#0f172a; border:1px solid #334155; flex-shrink:0; }
+            .sf-ps-pname { font-size:11.5px; font-weight:700; color:#f8fafc; line-height:1.3; height:30px; min-height:30px; max-height:30px; width:100%; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; text-overflow:ellipsis; word-break:break-word; }
+            .sf-ps-pbadges { display:flex; flex-direction:column; align-items:stretch; justify-content:flex-end; gap:2.5px; width:100%; margin-top:auto; }
+            .sf-ps-pico { font-size:9px; line-height:1; flex-shrink:0; }
+            .sf-ps-pready { display:flex; align-items:center; justify-content:center; gap:2px; width:100%; box-sizing:border-box; font-size:10px; line-height:1.2; font-weight:700; padding:1.5px 4px; border-radius:4px; border:1px solid #991b1b; background:#3b1219; color:#f87171; white-space:nowrap; text-align:center; }
+            .sf-ps-pready.ok { color:#34d399; border-color:#047857; background:#063729; }
+            .sf-ps-pstock { display:flex; align-items:center; justify-content:center; gap:2px; width:100%; box-sizing:border-box; font-size:10px; line-height:1.2; font-weight:700; color:#38bdf8; background:#0c2d48; border:1px solid #0369a1; border-radius:4px; padding:1.5px 4px; white-space:nowrap; text-align:center; }
+            .sf-ps-mmat { font-size:11.5px; color:#cbd5e1; background:#162033; border:1px solid #334155; border-right:3px solid #3b82f6; border-radius:8px; padding:8px 9px; display:flex; flex-direction:column; gap:6px; }
+            .sf-ps-mmat-head { font-size:11.5px; font-weight:700; color:#e2e8f0; display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+            .sf-ps-mmat-barn { font-size:11px; font-weight:700; color:#38bdf8; background:#0c2d48; border:1px solid #0369a1; border-radius:5px; padding:2px 7px; white-space:nowrap; }
+            .sf-ps-maxbar { display:flex; align-items:center; justify-content:space-between; gap:8px; background:#0f172a; border:1px solid #1e3a8a; border-radius:7px; padding:6px 9px; }
+            .sf-ps-maxtxt { font-size:11.5px; font-weight:700; color:#e2e8f0; }
+            .sf-ps-maxnum { color:#34d399; }
+            .sf-ps-maxnum.zero { color:#f87171; }
+            .sf-ps-maxbtn { padding:4px 9px; border-radius:6px; border:1px solid #3b82f6; background:#1d4ed8; color:#fff; font-size:11px; font-weight:700; cursor:pointer; white-space:nowrap; }
+            .sf-ps-maxbtn:disabled { background:#334155; border-color:#475569; color:#94a3b8; cursor:not-allowed; }
+            .sf-ps-mat-grid { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); grid-auto-rows:1fr; align-items:stretch; gap:6px; }
+            .sf-ps-mat-grid.cols-2 { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+            .sf-ps-mat-grid.cols-1 { grid-template-columns:minmax(0, 1fr); }
+            @media (max-width:500px) { .sf-ps-mat-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); } .sf-ps-mat-grid.cols-1 { grid-template-columns:minmax(0, 1fr); } }
+            .sf-ps-mat-card { display:flex; flex-direction:column; justify-content:space-between; gap:5px; background:#0f172a; border:1px solid #1e293b; border-radius:7px; padding:6px 7px; min-width:0; box-sizing:border-box; }
+            .sf-ps-mat-card.deficit { border-color:#991b1b; background:#231218; }
+            .sf-ps-mat-top { display:flex; align-items:center; gap:5px; min-width:0; width:100%; }
+            .sf-ps-mat-img { width:26px; height:26px; border-radius:5px; object-fit:contain; background:#1e293b; border:1px solid #334155; flex-shrink:0; }
+            .sf-ps-mat-txt { flex:1; min-width:0; font-size:11.5px; font-weight:700; color:#f8fafc; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+            .sf-ps-mat-info-btn { display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px; min-width:20px; padding:0; border-radius:50%; border:1.5px solid #93c5fd; background:#2563eb; color:#fff; font-size:12px; font-weight:800; font-style:italic; font-family:Georgia,serif; cursor:pointer; flex-shrink:0; line-height:1; }
+            .sf-ps-mat-info-btn:hover { background:#1d4ed8; border-color:#dbeafe; }
+            .sf-ps-mat-stats { display:flex; align-items:center; gap:4px; flex-wrap:wrap; width:100%; margin-top:auto; }
+            .sf-ps-mat-pill { font-size:10px; font-weight:700; padding:1.5px 5px; border-radius:4px; white-space:nowrap; }
+            .sf-ps-mat-pill.barn { color:#38bdf8; background:#0c2d48; border:1px solid #0369a1; }
+            .sf-ps-mat-pill.req { color:#fbbf24; background:#3b2606; border:1px solid #b45309; }
+            .sf-ps-mat-badge { font-size:10px; font-weight:700; padding:1.5px 5px; border-radius:4px; border:1px solid #334155; background:#1e293b; white-space:nowrap; }
+            .sf-ps-mat-badge.ok { color:#34d399; border-color:#047857; background:#063729; }
+            .sf-ps-mat-badge.err { color:#f87171; border-color:#991b1b; background:#3b1219; }
+            .sf-ps-srcpop { position:absolute; z-index:40; width:244px; max-width:calc(100% - 16px); background:#0b1220; border:1px solid #38bdf8; border-radius:9px; padding:7px; display:flex; flex-direction:column; gap:5px; box-sizing:border-box; }
+            .sf-ps-srcpop-head { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:11px; font-weight:700; color:#38bdf8; border-bottom:1px solid #1e293b; padding-bottom:4px; }
+            .sf-ps-srcpop-x { border:none; background:#1e293b; color:#fca5a5; border-radius:4px; width:20px; height:18px; font-size:10px; font-weight:700; cursor:pointer; padding:0; }
+            .sf-ps-srcpop-list { max-height:175px; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
+            .sf-ps-srcpop-item { display:flex; align-items:center; justify-content:space-between; gap:6px; width:100%; padding:5px 7px; border:1px solid #1e293b; border-radius:6px; background:#131c31; color:#f8fafc; font-size:11px; font-weight:700; cursor:pointer; text-align:right; box-sizing:border-box; }
+            .sf-ps-srcpop-item:hover { border-color:#38bdf8; background:#172554; }
+            .sf-ps-srcpop-l { display:flex; align-items:center; gap:5px; min-width:0; flex:1; }
+            .sf-ps-srcpop-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+            .sf-ps-srcpop-tag { font-size:9.5px; font-weight:700; padding:1px 5px; border-radius:4px; white-space:nowrap; flex-shrink:0; color:#34d399; background:#063729; border:1px solid #047857; }
+            .sf-ps-srcpop-tag.shop { color:#38bdf8; background:#0c2d48; border-color:#0369a1; }
+            .sf-ps-srcpop-tag.gift { color:#fbbf24; background:#3b2606; border-color:#b45309; }
+            .sf-ps-srcpop-tag.craft { color:#c4b5fd; background:#2e1065; border-color:#6d28d9; }
             .sf-ps-qrow { display:flex; gap:7px; align-items:stretch; }
             .sf-ps-mqty { flex:1; min-width:0; box-sizing:border-box; padding:8px; border-radius:8px; border:1px solid #3b82f6; background:#1e293b; color:#fff; font-size:15px; font-weight:700; text-align:center; }
             .sf-ps-madd { padding:0 12px; border:1px solid #3b82f6; border-radius:8px; background:#1d4ed8; color:#fff; font-weight:700; font-size:12px; cursor:pointer; white-space:nowrap; }
-            .sf-ps-qchips { display:flex; gap:6px; justify-content:center; margin-top:7px; }
+            .sf-ps-qchips { display:flex; gap:6px; justify-content:center; margin-top:7px; flex-wrap:wrap; }
             .sf-ps-qchip { padding:5px 10px; border-radius:6px; border:1px solid #475569; background:#1e293b; color:#e2e8f0; font-weight:700; font-size:12px; cursor:pointer; }
             .sf-ps-qwrap { background:#1e293b; border:1px solid #334155; border-radius:8px; padding:8px 10px; display:none; flex-direction:column; gap:6px; }
             .sf-ps-qwrap.open { display:flex; }
-            .sf-ps-qlist { max-height:130px; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
-            .sf-ps-qitem { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 7px; border-radius:6px; background:#0f172a; border:1px solid #1e293b; font-size:11.5px; }
+            .sf-ps-qlist { max-height:150px; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
+            .sf-ps-qitem { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:5px 7px; border-radius:6px; background:#0f172a; border:1px solid #1e293b; font-size:11.5px; }
             .sf-ps-qitem-l { display:flex; align-items:center; gap:6px; min-width:0; flex:1; }
-            .sf-ps-qord { color:#93c5fd; font-weight:700; flex-shrink:0; }
+            .sf-ps-qord { color:#93c5fd; font-weight:700; flex-shrink:0; min-width:18px; }
             .sf-ps-qimg { width:22px; height:22px; border-radius:4px; object-fit:contain; background:#1e293b; border:1px solid #334155; flex-shrink:0; }
             .sf-ps-qname { color:#f8fafc; font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-            .sf-ps-qitem-r { display:flex; align-items:center; gap:6px; flex-shrink:0; }
-            .sf-ps-qcnt { color:#4ade80; font-weight:700; font-size:11px; }
-            .sf-ps-qdel { border:none; border-radius:4px; background:#334155; color:#fca5a5; width:22px; height:20px; font-weight:700; cursor:pointer; }
+            .sf-ps-qitem-r { display:flex; align-items:center; gap:4px; flex-shrink:0; }
+            .sf-ps-qcnt { color:#4ade80; font-weight:700; font-size:11px; margin-left:3px; }
+            .sf-ps-qedit-inp { width:52px; padding:2px 4px; border-radius:4px; border:1px solid #3b82f6; background:#1e293b; color:#fff; font-size:11px; font-weight:700; text-align:center; }
+            .sf-ps-qbtn { border:1px solid #334155; border-radius:4px; background:#1e293b; color:#cbd5e1; width:24px; height:22px; font-size:11px; font-weight:700; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; padding:0; }
+            .sf-ps-qbtn:disabled { opacity:0.35; cursor:not-allowed; }
+            .sf-ps-qbtn.ok { background:#16a34a; border-color:#22c55e; color:#fff; }
+            .sf-ps-qbtn.del { color:#fca5a5; border-color:#7f1d1d; }
             .sf-ps-mrun { padding:10px; border:none; border-radius:8px; background:#16a34a; color:#fff; font-weight:700; font-size:13.5px; cursor:pointer; }
             .sf-ps-mrun:disabled { background:#334155; color:#94a3b8; cursor:not-allowed; }
             .sf-ps-scope { background:#1e293b; border:1px solid #334155; border-radius:8px; padding:8px 10px; display:flex; flex-direction:column; gap:6px; }
@@ -28417,14 +30543,19 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         const self = this;
 
         // 1. Native App.MessageCenter.dealMsg hook (Article 3)
+        // Snapshot type/param before origDealMsg calls msgVo.dispose()
         const mc = uw.App?.MessageCenter;
         if (mc && typeof mc.dealMsg === 'function' && !this._dealMsgHooked) {
             this._dealMsgHooked = true;
             const origDealMsg = mc.dealMsg;
             mc.dealMsg = function(msgVo) {
+                const snap = msgVo ? {
+                    type: msgVo.type,
+                    param: Array.isArray(msgVo.param) ? [...msgVo.param] : msgVo.param
+                } : null;
                 const res = origDealMsg.apply(this, arguments);
                 try {
-                    self._onMessageCenterDealMsg(msgVo);
+                    if (snap && snap.type) self._onMessageCenterDealMsg(snap);
                 } catch (e) {}
                 return res;
             };
@@ -28594,10 +30725,39 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             if (!proto || typeof proto[name] !== 'function' || proto[name].__sfPsEntityHooked) return;
             const orig = proto[name];
             const wrapped = function() {
+                let snap = null;
+                if (name === 'onProductComplete' && !self._internalAction && this && !this.isDestroyed) {
+                    const key = self._moToKey.get(this) || self._getMoKey(this);
+                    if (key && self.schedules[key]?.running) {
+                        const prevP = typeof this.getProducts === 'function'
+                            ? Number(this.getProducts()) || 0
+                            : (Array.isArray(this.products) ? this.products.length : (Number(this.products) || 0));
+                        snap = {
+                            key,
+                            prevP,
+                            prevStart: Math.max(Number(this.start_time || 0), Number(self._serverStartTimes?.get(key) || 0)),
+                            prevCollTime: Number(this._collTime || 0),
+                            collectIn: Number(this.collect_in || 0)
+                        };
+                    }
+                }
                 const res = orig.apply(this, arguments);
                 if (!self._internalAction && this && !this.isDestroyed) {
-                    const key = self._moToKey.get(this) || self._getMoKey(this);
-                    if (self.schedules[key]?.running) {
+                    const key = snap?.key || self._moToKey.get(this) || self._getMoKey(this);
+                    if (key && self.schedules[key]?.running) {
+                        if (snap && snap.prevStart > 0 && snap.collectIn > 0) {
+                            const newP = typeof this.getProducts === 'function'
+                                ? Number(this.getProducts()) || 0
+                                : (Array.isArray(this.products) ? this.products.length : (Number(this.products) || 0));
+                            if (newP > snap.prevP) {
+                                if (!self._safeCollectAt) self._safeCollectAt = new Map();
+                                self._safeCollectAt.set(key, snap.prevStart + snap.prevCollTime + (newP - snap.prevP) * snap.collectIn + 2.5);
+                            }
+                            if (Number(this.start_time || 0) > 0) {
+                                if (!self._serverStartTimes) self._serverStartTimes = new Map();
+                                self._serverStartTimes.set(key, Number(this.start_time));
+                            }
+                        }
                         self._triggerKeyDebounced(key, 80);
                     }
                 }
@@ -28607,14 +30767,57 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             proto[name] = wrapped;
         };
 
+        const wrapAutoCheck = (proto) => {
+            if (!proto || typeof proto._automation_check !== 'function' || proto._automation_check.__sfPsAutoBlockHooked) return;
+            const origAuto = proto._automation_check;
+            const wrappedAuto = function() {
+                try {
+                    const key = self._moToKey.get(this) || self._getMoKey(this);
+                    if (key && self.schedules[key]?.running) {
+                        return;
+                    }
+                } catch (e) {}
+                return origAuto.apply(this, arguments);
+            };
+            wrappedAuto.__sfPsAutoBlockHooked = true;
+            proto._automation_check = wrappedAuto;
+        };
+
         const machineCls = uw.Machine || (uw.egret?.getDefinitionByName && uw.egret.getDefinitionByName('Machine'));
         if (machineCls?.prototype) {
+            wrapAutoCheck(machineCls.prototype);
             ['onProduction', 'onProductComplete', 'collect', 'refill', 'update'].forEach(m => hookMethod(machineCls.prototype, m));
         }
         const animalCls = uw.Animal || (uw.egret?.getDefinitionByName && uw.egret.getDefinitionByName('Animal'));
         if (animalCls?.prototype) {
+            wrapAutoCheck(animalCls.prototype);
             ['onProduction', 'onProductComplete', 'collect', 'feed', 'update'].forEach(m => hookMethod(animalCls.prototype, m));
         }
+    }
+
+    _applyConfirmedCollect(key, count = 1) {
+        const sched = this.schedules[key];
+        const item = this.itemsByKey.get(key);
+        const pending = Number(this._pendingCollects?.get(key) || 0);
+        if (!sched || !sched.running || !item || pending <= 0) return false;
+
+        const applied = Math.min(pending, Math.max(1, Number(count) || 1));
+        const remPending = pending - applied;
+        if (remPending > 0) this._pendingCollects.set(key, remPending);
+        else this._pendingCollects.delete(key);
+
+        sched.done += applied;
+        if (Array.isArray(sched.queue) && sched.queue[0]) {
+            sched.queue[0].done = sched.done;
+        }
+        if (sched.target > 0 && sched.done >= sched.target) {
+            this._completeSchedule(key, item, sched);
+            return true;
+        }
+        this._save();
+        this._syncBadgeForKey(key);
+        this._updateRowDom(key);
+        return false;
     }
 
     _onMessageCenterDealMsg(msgVo) {
@@ -28629,6 +30832,21 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             return;
         }
 
+        if (type === 'HTTP_FAIL') {
+            if (this._pendingOps) this._pendingOps.clear();
+            if (this._pendingCollects) this._pendingCollects.clear();
+            if (uw.NetUtils?.netManager?.topBatch?.state === 4) {
+                const activeKeys = Object.keys(this.schedules).filter(k => this.schedules[k]?.running);
+                for (const k of activeKeys) {
+                    const s = this.schedules[k];
+                    if (s) s.error = 'توقف طابور الحفظ (S_FAILED) — أعد تحميل اللعبة';
+                    this._syncBadgeForKey(k);
+                    this._updateRowDom(k);
+                }
+            }
+            return;
+        }
+
         if (type !== 'HTTP_SUCCESS') return;
         const url = String(param[0] || '');
         const data = param[1];
@@ -28637,9 +30855,10 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         const activeKeys = Object.keys(this.schedules).filter(k => this.schedules[k]?.running);
         if (activeKeys.length === 0) return;
 
-        const queueMethods = (url.includes('execute_batch') && Array.isArray(sent?.queue))
-            ? sent.queue.map(q => String(q?.method || ''))
+        const queueItems = (url.includes('execute_batch') && Array.isArray(sent?.queue))
+            ? sent.queue
             : [];
+        const queueMethods = queueItems.map(q => String(q?.method || ''));
 
         const isStructure = url.includes('load_farm') || url.includes('retrieve_data') ||
             url.includes('add_object') || url.includes('move_object') || url.includes('remove_object') ||
@@ -28651,47 +30870,124 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         }
 
         const updates = Array.isArray(data?.objects_to_update) ? data.objects_to_update : [];
+        const handledKeys = new Set();
+        const collectHandledKeys = new Set();
+        const failedKeys = new Set();
         if (updates.length > 0 && uw.GameGridData?.getMOByUniqueId) {
-            let matchedAny = false;
+            if (!this._serverStartTimes) this._serverStartTimes = new Map();
+            if (!this._safeCollectAt) this._safeCollectAt = new Map();
             for (const upd of updates) {
                 if (!upd?.unique_id) continue;
                 const mo = uw.GameGridData.getMOByUniqueId(upd.unique_id);
                 if (mo && !mo.isDestroyed) {
                     const key = this._moToKey.get(mo) || this._getMoKey(mo);
+                    this._clearPendingServerOp(key);
+                    handledKeys.add(key);
+                    if (upd.error) {
+                        failedKeys.add(key);
+                        this._pendingCollects?.delete(key);
+                        if (String(upd.error).includes('not products')) {
+                            const m = String(upd.error).match(/start time:\s*(\d+),\s*products:\s*(\d+),\s*raw materials:\s*(\d+)/i);
+                            if (m) {
+                                const srvSt = Number(m[1] || 0);
+                                const srvProd = Number(m[2] || 0);
+                                const srvRaw = Number(m[3] || 0);
+                                this._serverStartTimes.set(key, srvSt);
+                                try {
+                                    mo.start_time = srvSt;
+                                    mo._collTime = 0;
+                                    if (!Array.isArray(mo.products)) mo.products = srvProd;
+                                    if (!Array.isArray(mo.raw_materials)) mo.raw_materials = srvRaw;
+                                    mo.stopTimer?.();
+                                    if (srvSt > 0) mo.startTimer?.();
+                                    mo.updateStage?.();
+                                } catch (e) {}
+                            }
+                            if (this._collectCooldown) this._collectCooldown.delete(key);
+                            if (this.schedules[key]?.running) {
+                                const stNow = Number(uw.ServerTime?.timestamp || Math.floor(Date.now() / 1000));
+                                const srvSt = Number(this._serverStartTimes.get(key) || mo.start_time || 0);
+                                const collectIn = Number(mo.collect_in || 0);
+                                if (srvSt > 0 && collectIn > 0) {
+                                    this._safeCollectAt.set(key, srvSt + collectIn + 2.8);
+                                }
+                                const waitMs = (srvSt > 0 && collectIn > 0)
+                                    ? Math.max(800, ((srvSt + collectIn + 3) - stNow) * 1000)
+                                    : 1500;
+                                this._armItemTimer(key, waitMs);
+                            }
+                        } else if (this.schedules[key]) {
+                            this.schedules[key].error = String(upd.error);
+                            this._syncBadgeForKey(key);
+                            this._updateRowDom(key);
+                        }
+                        continue;
+                    }
+                    const hasCollectInPacket = url.includes('collect_product') ||
+                        queueItems.some(q => String(q?.method || '').includes('collect_product') && (
+                            Number(q?.data?.unique_id) === Number(upd.unique_id) ||
+                            (mo?.map_unique_id !== undefined && Number(q?.data?.unique_id) === Number(mo.map_unique_id)) ||
+                            (q?.data?.id !== undefined && Number(q.data.id) === Number(this.schedules[key]?.id) && Number(q.data.x) === Number(this.schedules[key]?.x) && Number(q.data.y) === Number(this.schedules[key]?.y))
+                        ));
+                    if (hasCollectInPacket && this._pendingCollects?.get(key) > 0) {
+                        collectHandledKeys.add(key);
+                        this._applyConfirmedCollect(key, 1);
+                    }
+                    if (upd.start_time !== undefined) {
+                        const srvSt = Number(upd.start_time || 0);
+                        this._serverStartTimes.set(key, srvSt);
+                        if (srvSt > 0 && srvSt > Number(mo.start_time || 0)) {
+                            try {
+                                mo.start_time = srvSt;
+                                mo.stopTimer?.();
+                                mo.startTimer?.();
+                            } catch (e) {}
+                        }
+                    }
+                    if (this._collectCooldown) this._collectCooldown.delete(key);
                     if (this.schedules[key]?.running) {
-                        matchedAny = true;
                         this._triggerKeyDebounced(key, 60);
                     }
                 }
             }
-            if (matchedAny) return;
         }
 
-        // Direct packet match for collect_product / refill_object / save_selected_material when objects_to_update is omitted
-        const isProdPacket = url.includes('collect_product') || url.includes('refill_object') || url.includes('save_selected_material') ||
-            queueMethods.some(m => m.includes('collect_product') || m.includes('refill_object') || m.includes('save_selected_material'));
+        // Direct packet match for collect_product / refill_object / feed_object / save_selected_material / save_selected_product when objects_to_update omits an entry
+        const isProdPacket = url.includes('collect_product') || url.includes('refill_object') || url.includes('feed_object') || url.includes('save_selected_material') || url.includes('save_selected_product') ||
+            queueMethods.some(m => m.includes('collect_product') || m.includes('refill_object') || m.includes('feed_object') || m.includes('save_selected_material') || m.includes('save_selected_product'));
         if (isProdPacket) {
-            const sentList = (url.includes('execute_batch') && Array.isArray(sent?.queue))
-                ? sent.queue.map(q => q?.params || q)
-                : [sent];
-            let matchedPacket = false;
-            for (const sp of sentList) {
+            const sentList = queueItems.length > 0
+                ? queueItems.map(q => ({ method: String(q?.method || ''), data: q?.data || q?.params || q }))
+                : [{ method: url, data: sent }];
+            for (const entry of sentList) {
+                const sp = entry.data;
                 if (!sp || typeof sp !== 'object') continue;
                 for (const k of activeKeys) {
+                    if (failedKeys.has(k)) continue;
                     const s = this.schedules[k];
                     if (!s) continue;
+                    const mo = this._keyToMo.get(k);
+                    const sameUid = sp.unique_id !== undefined && mo?.map_unique_id !== undefined && Number(sp.unique_id) === Number(mo.map_unique_id);
                     const sameId = sp.id !== undefined && Number(sp.id) === Number(s.id);
                     const sameXY = sp.x !== undefined && sp.y !== undefined && Number(sp.x) === Number(s.x) && Number(sp.y) === Number(s.y);
-                    if (sameId && sameXY) {
-                        matchedPacket = true;
-                        this._triggerKeyDebounced(k, 60);
+                    if (sameUid || (sameId && sameXY)) {
+                        this._clearPendingServerOp(k);
+                        if (entry.method.includes('collect_product') && !collectHandledKeys.has(k) && this._pendingCollects?.get(k) > 0) {
+                            collectHandledKeys.add(k);
+                            this._applyConfirmedCollect(k, 1);
+                        }
+                        if (!handledKeys.has(k)) {
+                            handledKeys.add(k);
+                            if (this.schedules[k]?.running) {
+                                this._triggerKeyDebounced(k, 60);
+                            }
+                        }
                     }
                 }
             }
-            if (matchedPacket) return;
         }
 
-        // If storage gained items (e.g. crop harvest, barn collect, gift box), retry items waiting on missing materials
+        // If storage gained items (e.g. crop harvest, barn collect, gift box, scheduled production), wake items waiting on missing materials
         const hasMissing = activeKeys.some(k => this.schedules[k]?.missingItemId);
         if (hasMissing) {
             const isStorageEvent = url.includes('harvest') || url.includes('collect') || url.includes('use_gift') || url.includes('buy_item') ||
@@ -28716,6 +31012,9 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         this._canvasBadges.clear();
         this._keyToMo.clear();
         this._moToKey = new WeakMap();
+        if (this._pendingOps) this._pendingOps.clear();
+        if (this._pendingCollects) this._pendingCollects.clear();
+        if (this._safeCollectAt) this._safeCollectAt.clear();
     }
 
     _onEntityStored(mo) {
@@ -28800,6 +31099,8 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         const rawMats = Array.isArray(cfg.raw_material) ? cfg.raw_material : (cfg.raw_material ? [cfg.raw_material] : []);
         const out = [];
 
+        const isPoll = !isMachine && Boolean(uw.PollinizerManager?.instance?.isPollAnimal?.(mo));
+
         for (let i = 0; i < prodList.length; i++) {
             const pEntry = prodList[i];
             const prodId = Number(typeof pEntry === 'object' ? (pEntry.id || pEntry.product) : pEntry) || 0;
@@ -28820,14 +31121,16 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
                     const mId = Number(mEntry?.id ?? mEntry ?? 0);
                     if (mId > 0) reqMats.push({ id: mId, qty: Number(mEntry?.qty || 1) });
                 }
-            } else {
-                const mId = Number(mo.raw_material_id || mo.raw_material || (Array.isArray(rawMats[0]) ? rawMats[0][0] : rawMats[0]) || 0);
-                if (mId > 0) reqMats.push({ id: mId, qty: 1 });
+            } else if (!isPoll) {
+                const rawEntry = Array.isArray(rawMats[0]) ? (rawMats[0][i] ?? rawMats[0][0]) : (rawMats[i] ?? rawMats[0]);
+                const mId = Number(rawEntry?.id ?? rawEntry ?? mo.raw_material_id ?? mo.raw_material ?? 0);
+                if (mId > 0) reqMats.push({ id: mId, qty: Number(rawEntry?.qty || 1) });
             }
             out.push({
                 index: i,
                 productId: prodId,
                 reqMats,
+                isPoll,
                 name: this._getItemName(prodId)
             });
         }
@@ -29010,7 +31313,6 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         }
 
         const isMachine = item.type === 'Machine';
-        const showSelect = item.products.length > 1 && (isMachine || item.isMulti);
         const curSel = isMachine
             ? (parseInt(mo?.selected_raw_material ?? mo?.serverData?.selected_raw_material, 10) || 0)
             : (parseInt(mo?.selected_product ?? mo?.serverData?.selected_product, 10) || 0);
@@ -29046,6 +31348,7 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
 
         let selectedProdIdx = curSel;
         let matBox = null;
+        let matCardRefs = [];
         const existingSched = this.schedules[item.key];
         const draftQueue = (existingSched && Array.isArray(existingSched.queue) && existingSched.queue.length > 0)
             ? existingSched.queue.map(q => ({
@@ -29054,176 +31357,6 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
                 done: Math.max(0, Number(q.done) || 0)
             }))
             : [];
-
-        const renderMatInfo = (prod) => {
-            if (!matBox) return;
-            matBox.textContent = '';
-            if (!prod) return;
-            const frag = document.createDocumentFragment();
-            const headRow = document.createElement('div');
-            headRow.className = 'sf-ps-mmat-head';
-            headRow.textContent = `📦 مخزون المنتج: ${this._getStock(prod.productId)}`;
-            frag.appendChild(headRow);
-
-            for (const rm of prod.reqMats) {
-                const st = this._getStock(rm.id);
-                const reqQty = rm.qty || 1;
-                const rmName = this._getItemName(rm.id);
-
-                const row = document.createElement('div');
-                row.className = 'sf-ps-mat-row';
-
-                const left = document.createElement('span');
-                left.className = 'sf-ps-mat-l';
-
-                const rmImg = document.createElement('img');
-                rmImg.className = 'sf-ps-mat-img';
-                rmImg.alt = rmName;
-                this._applyItemImg(rmImg, rm.id, rmName);
-
-                const mSpan = document.createElement('span');
-                mSpan.className = 'sf-ps-mat-txt';
-                mSpan.style.color = st >= reqQty ? '#4ade80' : '#f87171';
-                mSpan.textContent = `${rmName}: ${st} / ${reqQty}`;
-
-                const binfo = document.createElement('span');
-                binfo.className = 'sf-ps-mat-bin';
-                const barnSt = this._getBarnStock(rm.id);
-                const whSt = this._getWarehouseStock(rm.id);
-                binfo.textContent = `مخزن: ${barnSt} | مخزن عام: ${whSt}`;
-
-                const navBtn = document.createElement('button');
-                navBtn.type = 'button';
-                navBtn.className = 'sf-ps-mat-nav';
-                navBtn.title = `الانتقال إلى ${rmName}`;
-                navBtn.textContent = '🔍 اذهب';
-
-                navBtn.onclick = () => {
-                    this._navigateToMaterialSource(rm.id, rmName);
-                };
-
-                left.appendChild(rmImg);
-                left.appendChild(mSpan);
-
-                row.appendChild(left);
-                row.appendChild(navBtn);
-                frag.appendChild(row);
-            }
-            matBox.appendChild(frag);
-        };
-
-        if (isMachine && item.products.length > 0) {
-            const pWrap = document.createElement('div');
-            const pLbl = document.createElement('label');
-            pLbl.className = 'sf-ps-mlbl';
-            pLbl.textContent = item.products.length > 1
-                ? `اختر المنتج (${item.products.length}):`
-                : 'منتج الآلة:';
-            pWrap.appendChild(pLbl);
-
-            const prodRows = [];
-            if (item.products.length > 6) {
-                const pSearch = document.createElement('input');
-                pSearch.type = 'text';
-                pSearch.className = 'sf-ps-psearch';
-                pSearch.placeholder = '🔍 ابحث عن منتج...';
-                pSearch.addEventListener('input', () => {
-                    const q = this._norm(pSearch.value.trim());
-                    for (const entry of prodRows) {
-                        entry.btn.style.display = (!q || entry.normName.includes(q)) ? '' : 'none';
-                    }
-                });
-                pWrap.appendChild(pSearch);
-            }
-
-            const pList = document.createElement('div');
-            pList.className = 'sf-ps-plist';
-            const pFrag = document.createDocumentFragment();
-            let activeBtn = null;
-
-            if (!item.products.some(x => x.index === selectedProdIdx)) {
-                selectedProdIdx = item.products[0].index;
-            }
-
-            for (const p of item.products) {
-                const pBtn = document.createElement('button');
-                pBtn.type = 'button';
-                const isActive = p.index === selectedProdIdx;
-                pBtn.className = `sf-ps-pitem${isActive ? ' active' : ''}`;
-                if (isActive) activeBtn = pBtn;
-
-                const left = document.createElement('span');
-                left.className = 'sf-ps-pitem-l';
-
-                const img = document.createElement('img');
-                img.className = 'sf-ps-pimg';
-                img.alt = p.name;
-                this._applyItemImg(img, p.productId, p.name);
-
-                const nameEl = document.createElement('span');
-                nameEl.className = 'sf-ps-pname';
-                nameEl.textContent = p.name;
-
-                left.appendChild(img);
-                left.appendChild(nameEl);
-
-                const stockEl = document.createElement('span');
-                stockEl.className = 'sf-ps-pstock';
-                stockEl.textContent = `المخزون: ${this._getStock(p.productId)}`;
-
-                pBtn.appendChild(left);
-                pBtn.appendChild(stockEl);
-
-                pBtn.onclick = () => {
-                    selectedProdIdx = p.index;
-                    if (activeBtn && activeBtn !== pBtn) activeBtn.classList.remove('active');
-                    pBtn.classList.add('active');
-                    activeBtn = pBtn;
-                    renderMatInfo(p);
-                };
-
-                prodRows.push({ btn: pBtn, normName: this._norm(p.name) });
-                pFrag.appendChild(pBtn);
-            }
-
-            pList.appendChild(pFrag);
-            pWrap.appendChild(pList);
-
-            matBox = document.createElement('div');
-            matBox.className = 'sf-ps-mmat';
-            pWrap.appendChild(matBox);
-            body.appendChild(pWrap);
-
-            const curProdObj = item.products.find(x => x.index === selectedProdIdx) || item.products[0];
-            renderMatInfo(curProdObj);
-        } else if (showSelect) {
-            const pWrap = document.createElement('div');
-            const pLbl = document.createElement('label');
-            pLbl.className = 'sf-ps-mlbl';
-            pLbl.textContent = 'اختر المنتج:';
-            const prodSelect = document.createElement('select');
-            prodSelect.className = 'sf-ps-msel';
-            for (const p of item.products) {
-                const opt = document.createElement('option');
-                opt.value = String(p.index);
-                opt.textContent = `${p.name} (المخزون: ${this._getStock(p.productId)})`;
-                if (p.index === curSel) opt.selected = true;
-                prodSelect.appendChild(opt);
-            }
-            matBox = document.createElement('div');
-            matBox.className = 'sf-ps-mmat';
-            pWrap.appendChild(pLbl);
-            pWrap.appendChild(prodSelect);
-            pWrap.appendChild(matBox);
-            body.appendChild(pWrap);
-
-            const onSelChange = () => {
-                selectedProdIdx = parseInt(prodSelect.value, 10) || 0;
-                renderMatInfo(item.products.find(x => x.index === selectedProdIdx));
-            };
-            prodSelect.addEventListener('change', onSelChange);
-            onSelChange();
-        }
 
         const qWrap = document.createElement('div');
         const qLbl = document.createElement('label');
@@ -29245,6 +31378,348 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         qRow.appendChild(qInp);
         qRow.appendChild(addQueueBtn);
 
+        const updateMatDeficits = () => {
+            if (matCardRefs.length === 0) return;
+            const rawTarget = Math.max(0, parseInt(qInp.value, 10) || 0);
+            const mult = rawTarget > 0 ? rawTarget : 1;
+            const reqLabel = rawTarget > 0 ? 'المطلوب' : 'للدورة (∞)';
+            for (const ref of matCardRefs) {
+                const needed = ref.perUnit * mult;
+                const barnQty = ref.inv.barn;
+                const isDeficit = barnQty < needed;
+                const deficit = Math.max(0, needed - barnQty);
+                const reqText = `${reqLabel}: ${needed.toLocaleString('en-US')}`;
+                if (ref.lastReqText !== reqText) {
+                    ref.reqInfoEl.textContent = reqText;
+                    ref.lastReqText = reqText;
+                }
+                if (ref.lastDeficit !== isDeficit) {
+                    ref.card.classList.toggle('deficit', isDeficit);
+                    ref.badgeEl.className = isDeficit ? 'sf-ps-mat-badge err' : 'sf-ps-mat-badge ok';
+                    ref.lastDeficit = isDeficit;
+                }
+                const badgeText = isDeficit ? `❌ عجز ${deficit.toLocaleString('en-US')}` : '✅ متوفر';
+                if (ref.lastBadgeText !== badgeText) {
+                    ref.badgeEl.textContent = badgeText;
+                    ref.lastBadgeText = badgeText;
+                }
+            }
+        };
+
+        const renderMatInfo = (prod) => {
+            if (!matBox) return;
+            box.querySelector('.sf-ps-srcpop')?.remove();
+            matBox.textContent = '';
+            matCardRefs = [];
+            if (!prod) {
+                matBox.style.display = 'none';
+                return;
+            }
+            matBox.style.display = '';
+
+            const frag = document.createDocumentFragment();
+            const prodInv = this._getIngredientInventory(prod.productId);
+            const headRow = document.createElement('div');
+            headRow.className = 'sf-ps-mmat-head';
+            const headTitle = document.createElement('span');
+            headTitle.textContent = `📦 مخزون المنتج (${prod.name})`;
+            const headBarn = document.createElement('span');
+            headBarn.className = 'sf-ps-mmat-barn';
+            headBarn.textContent = `الحظيرة: ${prodInv.barn.toLocaleString('en-US')}`;
+            headRow.appendChild(headTitle);
+            headRow.appendChild(headBarn);
+            frag.appendChild(headRow);
+
+            const maxCraftable = this._computeMaxCraftable(prod);
+            const maxBar = document.createElement('div');
+            maxBar.className = 'sf-ps-maxbar';
+            const maxTxt = document.createElement('span');
+            maxTxt.className = 'sf-ps-maxtxt';
+            const readyPrefix = isMachine ? 'متاح للتصنيع الآن: ' : 'متاح للتشغيل الآن: ';
+            if (maxCraftable === null) {
+                maxTxt.textContent = `${readyPrefix}غير محدود`;
+            } else {
+                maxTxt.textContent = readyPrefix;
+                const numStrong = document.createElement('strong');
+                numStrong.className = `sf-ps-maxnum${maxCraftable <= 0 ? ' zero' : ''}`;
+                numStrong.textContent = `${maxCraftable.toLocaleString('en-US')} ${isMachine ? 'قطعة' : 'مرة'}`;
+                maxTxt.appendChild(numStrong);
+            }
+            maxBar.appendChild(maxTxt);
+
+            if (maxCraftable !== null) {
+                const maxBtn = document.createElement('button');
+                maxBtn.type = 'button';
+                maxBtn.className = 'sf-ps-maxbtn';
+                maxBtn.disabled = maxCraftable <= 0;
+                maxBtn.textContent = `⚡ الحد الأقصى (${maxCraftable.toLocaleString('en-US')})`;
+                maxBtn.onclick = () => {
+                    if (maxCraftable <= 0) return;
+                    qInp.value = String(maxCraftable);
+                    updateMatDeficits();
+                };
+                maxBar.appendChild(maxBtn);
+            }
+            frag.appendChild(maxBar);
+
+            if (!prod.reqMats || prod.reqMats.length === 0) {
+                const emptyMat = document.createElement('div');
+                emptyMat.className = 'sf-ps-mat-sub';
+                emptyMat.textContent = prod.isPoll
+                    ? 'يلقح من المزرعة تلقائياً (لا يستهلك علفاً من الحظيرة)'
+                    : (isMachine ? 'لا يتطلب مواد أولية' : 'لا يتطلب أعلافاً من الحظيرة');
+                frag.appendChild(emptyMat);
+                matBox.appendChild(frag);
+                return;
+            }
+
+            const matGrid = document.createElement('div');
+            const matCount = prod.reqMats.length;
+            matGrid.className = `sf-ps-mat-grid${matCount === 1 ? ' cols-1' : (matCount === 2 ? ' cols-2' : '')}`;
+
+            for (const rm of prod.reqMats) {
+                const inv = this._getIngredientInventory(rm.id);
+                const perUnit = Math.max(1, Number(rm.qty) || 1);
+                const rmName = this._getItemName(rm.id);
+
+                const card = document.createElement('div');
+                card.className = 'sf-ps-mat-card';
+
+                const topLine = document.createElement('div');
+                topLine.className = 'sf-ps-mat-top';
+
+                const rmImg = document.createElement('img');
+                rmImg.className = 'sf-ps-mat-img';
+                rmImg.alt = rmName;
+                this._applyItemImg(rmImg, rm.id, rmName);
+
+                const mSpan = document.createElement('span');
+                mSpan.className = 'sf-ps-mat-txt';
+                mSpan.textContent = rmName;
+                mSpan.title = rmName;
+
+                const infoBtn = document.createElement('button');
+                infoBtn.type = 'button';
+                infoBtn.className = 'sf-ps-mat-info-btn';
+                infoBtn.textContent = 'i';
+                infoBtn.title = `معلومات ومصدر ${rmName}`;
+                infoBtn.onclick = (ev) => {
+                    ev.stopPropagation();
+                    this._openMaterialSearch(rm.id, rmName, modal);
+                };
+
+                topLine.appendChild(rmImg);
+                topLine.appendChild(mSpan);
+                topLine.appendChild(infoBtn);
+
+                const statsRow = document.createElement('div');
+                statsRow.className = 'sf-ps-mat-stats';
+
+                const barnEl = document.createElement('span');
+                barnEl.className = 'sf-ps-mat-pill barn';
+                barnEl.textContent = `الحظيرة: ${inv.barn.toLocaleString('en-US')}`;
+
+                const reqInfoEl = document.createElement('span');
+                reqInfoEl.className = 'sf-ps-mat-pill req';
+
+                const badgeEl = document.createElement('span');
+                badgeEl.className = 'sf-ps-mat-badge';
+
+                statsRow.appendChild(barnEl);
+                statsRow.appendChild(reqInfoEl);
+                statsRow.appendChild(badgeEl);
+
+                card.appendChild(topLine);
+                card.appendChild(statsRow);
+                matGrid.appendChild(card);
+
+                matCardRefs.push({
+                    card,
+                    reqInfoEl,
+                    badgeEl,
+                    inv,
+                    perUnit,
+                    lastReqText: '',
+                    lastDeficit: null,
+                    lastBadgeText: ''
+                });
+            }
+
+            frag.appendChild(matGrid);
+            matBox.appendChild(frag);
+            updateMatDeficits();
+        };
+
+        if (item.products.length > 0) {
+            const pWrap = document.createElement('div');
+            const pLbl = document.createElement('label');
+            pLbl.className = 'sf-ps-mlbl';
+            pLbl.textContent = item.products.length > 1
+                ? `اختر المنتج (${item.products.length}):`
+                : (isMachine ? 'منتج الآلة:' : 'منتج الحيوان:');
+            pWrap.appendChild(pLbl);
+
+            matBox = document.createElement('div');
+            matBox.className = 'sf-ps-mmat';
+
+            const prodRows = [];
+            let activeBtn = null;
+            let prodFilterMode = 'all';
+            let searchQuery = '';
+
+            const toolbar = document.createElement('div');
+            toolbar.className = 'sf-ps-ptoolbar';
+
+            const pSearch = document.createElement('input');
+            pSearch.type = 'text';
+            pSearch.className = 'sf-ps-psearch';
+            pSearch.placeholder = isMachine ? '🔍 ابحث عن منتج...' : '🔍 ابحث عن منتج أو علف...';
+
+            const pFilters = document.createElement('div');
+            pFilters.className = 'sf-ps-pfilters';
+
+            const pList = document.createElement('div');
+            pList.className = 'sf-ps-plist';
+            const pEmpty = document.createElement('div');
+            pEmpty.className = 'sf-ps-pempty';
+            pEmpty.style.display = 'none';
+            pEmpty.textContent = isMachine ? 'لا توجد منتجات مطابقة للفلتر الحالي' : 'لا توجد منتجات أو أعلاف مطابقة للفلتر الحالي';
+
+            const applyProdFilters = () => {
+                let visibleCount = 0;
+                for (const entry of prodRows) {
+                    const matchSearch = !searchQuery || entry.normName.includes(searchQuery);
+                    let matchFilter = true;
+                    if (prodFilterMode === 'craftable') {
+                        matchFilter = entry.maxCraftable === null || entry.maxCraftable > 0;
+                    } else if (prodFilterMode === 'in_stock') {
+                        matchFilter = entry.stock > 0;
+                    }
+                    const show = matchSearch && matchFilter;
+                    entry.btn.style.display = show ? '' : 'none';
+                    if (show) visibleCount++;
+                }
+                pEmpty.style.display = visibleCount === 0 ? '' : 'none';
+            };
+
+            pSearch.addEventListener('input', () => {
+                searchQuery = this._norm(pSearch.value.trim());
+                applyProdFilters();
+            });
+            toolbar.appendChild(pSearch);
+
+            const filterDefs = [
+                { key: 'all', label: 'الكل' },
+                { key: 'craftable', label: isMachine ? 'جاهز للتصنيع' : 'جاهز للتشغيل' },
+                { key: 'in_stock', label: 'المتوفر في المخزون' }
+            ];
+            const filterBtns = [];
+            for (const fDef of filterDefs) {
+                const fBtn = document.createElement('button');
+                fBtn.type = 'button';
+                fBtn.className = `sf-ps-pfilter${fDef.key === 'all' ? ' active' : ''}`;
+                fBtn.textContent = fDef.label;
+                fBtn.onclick = () => {
+                    prodFilterMode = fDef.key;
+                    for (const b of filterBtns) b.classList.toggle('active', b === fBtn);
+                    applyProdFilters();
+                };
+                filterBtns.push(fBtn);
+                pFilters.appendChild(fBtn);
+            }
+            toolbar.appendChild(pFilters);
+            pWrap.appendChild(toolbar);
+
+            const pFrag = document.createDocumentFragment();
+
+            if (!item.products.some(x => x.index === selectedProdIdx)) {
+                selectedProdIdx = item.products[0].index;
+            }
+
+            for (const p of item.products) {
+                const pBtn = document.createElement('button');
+                pBtn.type = 'button';
+                const isActive = p.index === selectedProdIdx;
+                pBtn.className = `sf-ps-pitem${isActive ? ' active' : ''}`;
+                if (isActive) activeBtn = pBtn;
+
+                const img = document.createElement('img');
+                img.className = 'sf-ps-pimg';
+                img.alt = p.name;
+                this._applyItemImg(img, p.productId, p.name);
+
+                const nameEl = document.createElement('span');
+                nameEl.className = 'sf-ps-pname';
+                nameEl.textContent = p.name;
+                nameEl.title = p.name;
+
+                const stock = this._getIngredientInventory(p.productId).barn;
+                const maxC = this._computeMaxCraftable(p);
+
+                const badges = document.createElement('span');
+                badges.className = 'sf-ps-pbadges';
+
+                const stockEl = document.createElement('span');
+                stockEl.className = 'sf-ps-pstock';
+                const stockIco = document.createElement('span');
+                stockIco.className = 'sf-ps-pico';
+                stockIco.textContent = '📦';
+                stockEl.appendChild(stockIco);
+                stockEl.appendChild(document.createTextNode(stock.toLocaleString('en-US')));
+                stockEl.title = `المخزون في الحظيرة: ${stock.toLocaleString('en-US')}`;
+                badges.appendChild(stockEl);
+
+                const readyEl = document.createElement('span');
+                const canCraft = maxC === null || maxC > 0;
+                readyEl.className = `sf-ps-pready${canCraft ? ' ok' : ''}`;
+                const readyIco = document.createElement('span');
+                readyIco.className = 'sf-ps-pico';
+                readyIco.textContent = '⚡';
+                readyEl.appendChild(readyIco);
+                readyEl.appendChild(document.createTextNode(maxC === null ? '∞' : maxC.toLocaleString('en-US')));
+                readyEl.title = maxC === null
+                    ? (isMachine ? 'متاح للتصنيع الآن: غير محدود' : 'متاح للتشغيل الآن: غير محدود')
+                    : (maxC > 0
+                        ? `${isMachine ? 'متاح للتصنيع الآن' : 'متاح للتشغيل الآن'}: ${maxC.toLocaleString('en-US')}`
+                        : (isMachine ? 'غير متاح للتصنيع (0)' : 'غير متاح للتشغيل (0)'));
+                badges.appendChild(readyEl);
+
+                pBtn.appendChild(img);
+                pBtn.appendChild(nameEl);
+                pBtn.appendChild(badges);
+
+                pBtn.onclick = () => {
+                    selectedProdIdx = p.index;
+                    if (activeBtn && activeBtn !== pBtn) activeBtn.classList.remove('active');
+                    pBtn.classList.add('active');
+                    activeBtn = pBtn;
+                    renderMatInfo(p);
+                };
+
+                const matNames = (p.reqMats || []).map(rm => this._getItemName(rm.id)).join(' ');
+                prodRows.push({ btn: pBtn, normName: this._norm(`${p.name} ${matNames}`), maxCraftable: maxC, stock });
+                pFrag.appendChild(pBtn);
+            }
+
+            pList.appendChild(pFrag);
+            pList.appendChild(pEmpty);
+            pWrap.appendChild(pList);
+            pWrap.appendChild(matBox);
+            body.appendChild(pWrap);
+
+            const curProdObj = item.products.find(x => x.index === selectedProdIdx) || item.products[0];
+            if (!activeBtn && prodRows[0]) {
+                activeBtn = prodRows[0].btn;
+                activeBtn.classList.add('active');
+            }
+            renderMatInfo(curProdObj);
+            if (activeBtn) {
+                try { activeBtn.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+            }
+        }
+
+        qInp.addEventListener('input', updateMatDeficits);
+
         const chips = document.createElement('div');
         chips.className = 'sf-ps-qchips';
         [1, 5, 10, 20, 50, 0].forEach(n => {
@@ -29252,7 +31727,10 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             btn.type = 'button';
             btn.className = 'sf-ps-qchip';
             btn.textContent = n === 0 ? '∞' : String(n);
-            btn.onclick = () => { qInp.value = String(n); };
+            btn.onclick = () => {
+                qInp.value = String(n);
+                updateMatDeficits();
+            };
             chips.appendChild(btn);
         });
         qWrap.appendChild(qLbl);
@@ -29272,6 +31750,7 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         body.appendChild(queueWrap);
 
         let scopeMode = 'single';
+        let editingIdx = -1;
         const customChecks = new Map();
         const runBtn = document.createElement('button');
         runBtn.type = 'button';
@@ -29345,11 +31824,14 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             queueListEl.textContent = '';
             queueWrap.classList.toggle('open', draftQueue.length > 0);
             if (draftQueue.length === 0) {
+                editingIdx = -1;
                 syncRunBtnState();
                 return;
             }
-            queueLbl.textContent = `قائمة الانتظار المتسلسلة (${draftQueue.length}):`;
+            queueLbl.textContent = `قائمة الجدولة المتسلسلة (${draftQueue.length}):`;
             const frag = document.createDocumentFragment();
+            let focusEditInp = null;
+
             draftQueue.forEach((qItem, idx) => {
                 const prodObj = item.products.find(p => p.index === qItem.productIndex) || item.products[0];
                 const prodName = prodObj?.name || `منتج #${qItem.productIndex + 1}`;
@@ -29382,30 +31864,112 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
                 const right = document.createElement('span');
                 right.className = 'sf-ps-qitem-r';
 
-                const cnt = document.createElement('span');
-                cnt.className = 'sf-ps-qcnt';
-                const tgtLbl = qItem.target === 0 ? '∞' : `${qItem.target}×`;
-                cnt.textContent = qItem.done > 0 && qItem.target > 0 ? `${qItem.done}/${qItem.target}` : tgtLbl;
+                if (editingIdx === idx) {
+                    const editInp = document.createElement('input');
+                    editInp.type = 'number';
+                    editInp.min = '0';
+                    editInp.className = 'sf-ps-qedit-inp';
+                    editInp.value = String(qItem.target);
+                    focusEditInp = editInp;
 
-                const delBtn = document.createElement('button');
-                delBtn.type = 'button';
-                delBtn.className = 'sf-ps-qdel';
-                delBtn.title = 'حذف من القائمة';
-                delBtn.textContent = '✕';
-                delBtn.onclick = () => {
-                    draftQueue.splice(idx, 1);
+                    const commitEdit = () => {
+                        qItem.target = Math.max(0, parseInt(editInp.value, 10) || 0);
+                        editingIdx = -1;
+                        syncRunningSingleQueue();
+                        renderQueueList();
+                    };
+
+                    editInp.addEventListener('keydown', (ev) => {
+                        if (ev.key === 'Enter') { ev.preventDefault(); commitEdit(); }
+                        else if (ev.key === 'Escape') { editingIdx = -1; renderQueueList(); }
+                    });
+
+                    const okBtn = document.createElement('button');
+                    okBtn.type = 'button';
+                    okBtn.className = 'sf-ps-qbtn ok';
+                    okBtn.title = 'حفظ العدد';
+                    okBtn.textContent = '✓';
+                    okBtn.onclick = commitEdit;
+
+                    right.appendChild(editInp);
+                    right.appendChild(okBtn);
+                } else {
+                    const cnt = document.createElement('span');
+                    cnt.className = 'sf-ps-qcnt';
+                    const tgtLbl = qItem.target === 0 ? '∞' : `${qItem.target}×`;
+                    cnt.textContent = qItem.done > 0 && qItem.target > 0 ? `${qItem.done}/${qItem.target}` : tgtLbl;
+                    right.appendChild(cnt);
+                }
+
+                const upBtn = document.createElement('button');
+                upBtn.type = 'button';
+                upBtn.className = 'sf-ps-qbtn';
+                upBtn.title = 'رفع لأعلى';
+                upBtn.textContent = '⬆️';
+                upBtn.disabled = idx === 0;
+                upBtn.onclick = () => {
+                    if (idx === 0) return;
+                    const tmp = draftQueue[idx - 1];
+                    draftQueue[idx - 1] = draftQueue[idx];
+                    draftQueue[idx] = tmp;
+                    editingIdx = -1;
                     syncRunningSingleQueue();
                     renderQueueList();
                 };
 
-                right.appendChild(cnt);
+                const downBtn = document.createElement('button');
+                downBtn.type = 'button';
+                downBtn.className = 'sf-ps-qbtn';
+                downBtn.title = 'خفض لأسفل';
+                downBtn.textContent = '⬇️';
+                downBtn.disabled = idx === draftQueue.length - 1;
+                downBtn.onclick = () => {
+                    if (idx >= draftQueue.length - 1) return;
+                    const tmp = draftQueue[idx + 1];
+                    draftQueue[idx + 1] = draftQueue[idx];
+                    draftQueue[idx] = tmp;
+                    editingIdx = -1;
+                    syncRunningSingleQueue();
+                    renderQueueList();
+                };
+
+                const editBtn = document.createElement('button');
+                editBtn.type = 'button';
+                editBtn.className = 'sf-ps-qbtn';
+                editBtn.title = 'تعديل العدد';
+                editBtn.textContent = '✏️';
+                editBtn.onclick = () => {
+                    editingIdx = editingIdx === idx ? -1 : idx;
+                    renderQueueList();
+                };
+
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'sf-ps-qbtn del';
+                delBtn.title = 'حذف من القائمة';
+                delBtn.textContent = '🗑️';
+                delBtn.onclick = () => {
+                    draftQueue.splice(idx, 1);
+                    editingIdx = -1;
+                    syncRunningSingleQueue();
+                    renderQueueList();
+                };
+
+                right.appendChild(upBtn);
+                right.appendChild(downBtn);
+                right.appendChild(editBtn);
                 right.appendChild(delBtn);
 
                 row.appendChild(left);
                 row.appendChild(right);
                 frag.appendChild(row);
             });
+
             queueListEl.appendChild(frag);
+            if (focusEditInp) {
+                focusEditInp.focus();
+                focusEditInp.select();
+            }
             syncRunBtnState();
         };
 
@@ -29413,53 +31977,58 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             const qty = Math.max(0, parseInt(qInp.value, 10) || 0);
             const prodIdx = Math.max(0, Number(selectedProdIdx) || 0);
             draftQueue.push({ productIndex: prodIdx, target: qty, done: 0 });
+            editingIdx = -1;
             syncRunningSingleQueue();
             renderQueueList();
         };
 
         renderQueueList();
 
+        const sWrap = document.createElement('div');
+        sWrap.className = 'sf-ps-scope';
+        const sLbl = document.createElement('label');
+        sLbl.className = 'sf-ps-mlbl';
+        sLbl.style.marginBottom = '0';
+        sLbl.textContent = siblings.length > 1
+            ? `نطاق التشغيل (${siblings.length} نسخ مماثلة في المزرعة):`
+            : 'نطاق التشغيل:';
+        sWrap.appendChild(sLbl);
+
+        const opts = document.createElement('div');
+        opts.className = 'sf-ps-scope-opts';
+
+        const listWrap = document.createElement('div');
+        listWrap.className = 'sf-ps-slist-wrap';
+
+        const mkRadio = (val, text, checked) => {
+            const lbl = document.createElement('label');
+            lbl.className = 'sf-ps-sopt';
+            const inp = document.createElement('input');
+            inp.type = 'radio';
+            inp.name = 'sf-ps-entity-scope';
+            inp.value = val;
+            inp.checked = checked;
+            inp.addEventListener('change', () => {
+                if (!inp.checked) return;
+                scopeMode = val;
+                listWrap.classList.toggle('open', val === 'custom');
+                syncRunBtnState();
+            });
+            const sp = document.createElement('span');
+            sp.textContent = text;
+            lbl.appendChild(inp);
+            lbl.appendChild(sp);
+            return lbl;
+        };
+
+        opts.appendChild(mkRadio('single', `${isMachine ? 'الآلة الحالية فقط' : 'الحيوان الحالي فقط'} (#${item.typeIndex} • ${item.x},${item.y})`, true));
+        opts.appendChild(mkRadio('all', `${isMachine ? 'جميع الآلات المماثلة في المزرعة' : 'جميع الحيوانات المماثلة في المزرعة'} (${siblings.length} متاح)`, false));
         if (siblings.length > 1) {
-            const sWrap = document.createElement('div');
-            sWrap.className = 'sf-ps-scope';
-            const sLbl = document.createElement('label');
-            sLbl.className = 'sf-ps-mlbl';
-            sLbl.style.marginBottom = '0';
-            sLbl.textContent = `نطاق التشغيل (${siblings.length} نسخ في الأرض):`;
-            sWrap.appendChild(sLbl);
-
-            const opts = document.createElement('div');
-            opts.className = 'sf-ps-scope-opts';
-
-            const listWrap = document.createElement('div');
-            listWrap.className = 'sf-ps-slist-wrap';
-
-            const mkRadio = (val, text, checked) => {
-                const lbl = document.createElement('label');
-                lbl.className = 'sf-ps-sopt';
-                const inp = document.createElement('input');
-                inp.type = 'radio';
-                inp.name = 'sf-ps-entity-scope';
-                inp.value = val;
-                inp.checked = checked;
-                inp.addEventListener('change', () => {
-                    if (!inp.checked) return;
-                    scopeMode = val;
-                    listWrap.classList.toggle('open', val === 'custom');
-                    syncRunBtnState();
-                });
-                const sp = document.createElement('span');
-                sp.textContent = text;
-                lbl.appendChild(inp);
-                lbl.appendChild(sp);
-                return lbl;
-            };
-
-            opts.appendChild(mkRadio('single', `تشغيل ${isMachine ? 'هذه الآلة' : 'هذا الحيوان'} فقط (#${item.typeIndex} • ${item.x},${item.y})`, true));
-            opts.appendChild(mkRadio('all', `تشغيل الكل من نفس النوع في الأرض (${siblings.length} متاح)`, false));
             opts.appendChild(mkRadio('custom', 'تحديد نسخ معينة من القائمة', false));
-            sWrap.appendChild(opts);
+        }
+        sWrap.appendChild(opts);
 
+        if (siblings.length > 1) {
             const actions = document.createElement('div');
             actions.className = 'sf-ps-sactions';
             const mkActBtn = (txt, fn) => {
@@ -29523,8 +32092,8 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             listEl.appendChild(frag);
             listWrap.appendChild(listEl);
             sWrap.appendChild(listWrap);
-            body.appendChild(sWrap);
         }
+        body.appendChild(sWrap);
 
         syncRunBtnState();
         runBtn.onclick = () => {
@@ -29596,6 +32165,9 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         if (queue.length === 0) return;
         const head = queue[0];
 
+        this._pendingOps?.delete(key);
+        this._pendingCollects?.delete(key);
+        this._safeCollectAt?.delete(key);
         this.schedules[key] = {
             key,
             sceneId: item.sceneId,
@@ -29634,6 +32206,9 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             this.schedules[key].error = null;
             this.schedules[key].missingItemId = null;
         }
+        this._pendingOps?.delete(key);
+        this._pendingCollects?.delete(key);
+        this._safeCollectAt?.delete(key);
         this._save();
         this._syncBadgeForKey(key);
         this._updateRowDom(key);
@@ -29645,7 +32220,7 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         for (const item of this.items) {
             const s = this.schedules[item.key];
             if (!s) continue;
-            if (!s.running && Number(s.target) > 0) {
+            if (!s.running && (Number(s.target) >= 0 || (Array.isArray(s.queue) && s.queue.length > 0))) {
                 s.done = 0;
                 s.running = true;
                 s.error = null;
@@ -29666,6 +32241,9 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         this._itemTimers.clear();
         for (const t of this._debounceTimers.values()) clearTimeout(t);
         this._debounceTimers.clear();
+        this._pendingOps?.clear();
+        this._pendingCollects?.clear();
+        this._safeCollectAt?.clear();
         for (const k of Object.keys(this.schedules)) {
             this.schedules[k].running = false;
             this.schedules[k].error = null;
@@ -29705,13 +32283,56 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         return null;
     }
 
-    _syncLiveServerCoords(mo) {
+    _isNetQueueBlocked(uw) {
+        const nu = uw?.NetUtils;
+        if (!nu || nu.sendable === false) return 'disabled';
+        if (nu.netManager?.topBatch?.state === 4) return 'failed';
+        return '';
+    }
+
+    _flushNetSafe(uw) {
+        const nu = uw?.NetUtils;
+        if (!nu || typeof nu.flush !== 'function' || nu.sendable === false) return;
+        const nm = nu.netManager;
+        if (nm?.topBatch?.state === 4) return;
+        if (!nm?.curBatch || nm.curBatch.cmdLen > 0) {
+            nu.flush(() => {});
+        }
+    }
+
+    _syncLiveServerCoords(mo, sched = null) {
         const sd = mo?.serverData;
         if (!sd || !mo.parent || mo.waiting_to_process) return;
         const gx = Number(mo.grid_x);
         const gy = Number(mo.grid_y);
-        if (Number.isFinite(gx)) sd.x = gx;
-        if (Number.isFinite(gy)) sd.y = gy;
+        if (Number.isFinite(gx)) {
+            sd.x = gx;
+            if (sched) sched.x = gx;
+        }
+        if (Number.isFinite(gy)) {
+            sd.y = gy;
+            if (sched) sched.y = gy;
+        }
+    }
+
+    _isPendingServerOp(key) {
+        if (!this._pendingOps || !key) return false;
+        const until = this._pendingOps.get(key) || 0;
+        if (!until) return false;
+        if (Date.now() >= until) {
+            this._pendingOps.delete(key);
+            return false;
+        }
+        return true;
+    }
+
+    _markPendingServerOp(key, ttlMs = 8000) {
+        if (!this._pendingOps) this._pendingOps = new Map();
+        if (key) this._pendingOps.set(key, Date.now() + ttlMs);
+    }
+
+    _clearPendingServerOp(key) {
+        if (this._pendingOps && key) this._pendingOps.delete(key);
     }
 
     _processEntity(key) {
@@ -29727,7 +32348,28 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             return;
         }
 
-        const mo = this._getExactMO(key);
+        const netBlock = this._isNetQueueBlocked(uw);
+        if (netBlock === 'failed') {
+            sched.error = 'توقف طابور الحفظ (S_FAILED) — أعد تحميل اللعبة';
+            this._syncBadgeForKey(key);
+            this._updateRowDom(key);
+            return;
+        }
+        if (netBlock === 'disabled') {
+            this._armItemTimer(key, 800);
+            return;
+        }
+
+        if (this._isPendingServerOp(key)) {
+            this._armItemTimer(key, 500);
+            return;
+        }
+
+        let mo = this._getExactMO(key);
+        if (!mo) {
+            this._syncItems();
+            mo = this._getExactMO(key);
+        }
         if (!mo || (typeof mo.is_under_construction === 'function' && mo.is_under_construction())) return;
         if (!mo.usable || mo.waiting_to_process) {
             this._armItemTimer(key, 600);
@@ -29736,6 +32378,19 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
 
         this._internalAction = true;
         try {
+            if (!this._serverStartTimes) this._serverStartTimes = new Map();
+            if (!this._collectCooldown) this._collectCooldown = new Map();
+            if (!this._safeCollectAt) this._safeCollectAt = new Map();
+            if (!this._pendingCollects) this._pendingCollects = new Map();
+
+            const stNow = Number(uw.ServerTime?.timestamp || Math.floor(Date.now() / 1000));
+            const prevP = typeof mo.getProducts === 'function'
+                ? Number(mo.getProducts()) || 0
+                : (Array.isArray(mo.products) ? mo.products.length : (Number(mo.products) || 0));
+            const prevStart = Math.max(Number(mo.start_time || 0), Number(this._serverStartTimes.get(key) || 0));
+            const prevCollTime = Number(mo._collTime || 0);
+            const collectIn = Number(mo.collect_in || 0);
+
             if (typeof mo.checkProducts === 'function') {
                 try { mo.checkProducts(); } catch (e) {}
             }
@@ -29743,42 +32398,56 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             const pCount = typeof mo.getProducts === 'function'
                 ? Number(mo.getProducts()) || 0
                 : (Array.isArray(mo.products) ? mo.products.length : (Number(mo.products) || 0));
+            if (pCount > prevP && prevStart > 0 && collectIn > 0) {
+                this._safeCollectAt.set(key, prevStart + prevCollTime + (pCount - prevP) * collectIn + 2.5);
+            }
             const canCollect = typeof mo.can_collect === 'function' ? mo.can_collect() : (pCount > 0);
 
-            // Phase A: Collect ready product(s) from this exact MO
+            // Phase A: Collect ready product(s) from this exact MO (guard newly promoted items for +2.5s server skew)
             if (pCount > 0 && canCollect) {
-                this._syncLiveServerCoords(mo);
+                const safeAt = Number(this._safeCollectAt.get(key) || 0);
+                if (safeAt > stNow && (safeAt - stNow) <= 6) {
+                    this._armItemTimer(key, Math.max(300, (safeAt + 0.15 - stNow) * 1000));
+                    return;
+                }
+                this._safeCollectAt.delete(key);
+
+                if (Date.now() < (this._collectCooldown.get(key) || 0)) {
+                    this._armItemTimer(key, 600);
+                    return;
+                }
+                this._collectCooldown.set(key, Date.now() + 2500);
+                this._markPendingServerOp(key, 8000);
+                this._syncLiveServerCoords(mo, sched);
+                this._pendingCollects.set(key, (this._pendingCollects.get(key) || 0) + 1);
                 const gc = uw.GF?.gameController;
                 if (gc && typeof gc._collectMapObject === 'function') {
                     gc._collectMapObject(mo);
                 } else if (typeof mo.collect === 'function') {
                     mo.collect();
                 }
-                if (uw.NetUtils?.flush) uw.NetUtils.flush();
-
-                sched.done++;
-                if (Array.isArray(sched.queue) && sched.queue[0]) {
-                    sched.queue[0].done = sched.done;
-                }
-                if (sched.target > 0 && sched.done >= sched.target) {
-                    this._completeSchedule(key, item, sched);
-                    return;
-                }
-                this._save();
-                this._syncBadgeForKey(key);
-                this._updateRowDom(key);
-                this._armItemTimer(key, 250);
+                const nextSt = Number(mo.start_time || 0);
+                this._serverStartTimes.set(key, nextSt > 0 ? Math.max(stNow, nextSt) : 0);
+                this._flushNetSafe(uw);
+                this._armItemTimer(key, 2600);
                 return;
             }
 
-            // Phase B: Wait for in-progress production
-            const rem = typeof mo.nextProductTime === 'function' ? Number(mo.nextProductTime()) || 0 : 0;
-            if (mo.is_working || rem > 0) {
-                this._armItemTimer(key, (Math.max(1, rem) + 0.6) * 1000);
+            // Phase B: Wait for in-progress production (account for _collTime after mid-cycle collect)
+            const rawRem = typeof mo.nextProductTime === 'function' ? Number(mo.nextProductTime()) || 0 : 0;
+            const curCollTime = Number(mo._collTime || 0);
+            const effRem = Math.max(
+                rawRem,
+                (mo.is_working && Number(mo.start_time || 0) > 0 && Number(mo.collect_in || 0) > 0)
+                    ? Math.max(0, Number(mo.start_time) + curCollTime + Number(mo.collect_in) - stNow)
+                    : 0
+            );
+            if (mo.is_working || effRem > 0) {
+                this._armItemTimer(key, (Math.max(1, effRem) + 2.5) * 1000);
                 return;
             }
 
-            // Phase C: Start production if raw materials already loaded
+            // Phase C: Start production if raw materials already loaded (never overwrite a future server start_time)
             const isMachine = item.type === 'Machine';
             const isPoll = !isMachine && Boolean(uw.PollinizerManager?.instance?.isPollAnimal?.(mo));
             const hasRaw = isMachine
@@ -29786,10 +32455,18 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
                 : (!isPoll && (typeof mo.getRawMaterials === 'function' ? mo.getRawMaterials() > 0 : false));
 
             const maxProd = Number(mo.max_products || 3);
-            if (hasRaw && pCount < maxProd && typeof mo.produce === 'function') {
+            if (hasRaw && pCount < maxProd && !mo.is_working && !(Number(mo.start_time || 0) > stNow) && typeof mo.produce === 'function') {
                 mo.produce();
+                const startedAt = Number(mo.start_time || 0);
+                if (startedAt > 0) this._serverStartTimes.set(key, Math.max(stNow, startedAt));
                 const nextRem = (typeof mo.nextProductTime === 'function' ? Number(mo.nextProductTime()) || 0 : 0) || Number(mo.collect_in) || 2;
-                this._armItemTimer(key, (nextRem + 0.6) * 1000);
+                this._armItemTimer(key, (nextRem + 2.5) * 1000);
+                return;
+            }
+
+            // If output tray is already at capacity (e.g. pending manual collect), do not over-refill/over-feed
+            if (pCount >= maxProd) {
+                this._armItemTimer(key, 600);
                 return;
             }
 
@@ -29821,12 +32498,20 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
 
     _refillExactMachine(key, item, mo, sched, now) {
         const uw = this._uw();
+        if (this._isNetQueueBlocked(uw)) return;
         const sd = mo.serverData || {};
         const targetIdx = Math.max(0, Number(sched.productIndex) || 0);
-        const curSel = parseInt(mo.selected_raw_material ?? sd.selected_raw_material, 10) || 0;
+        const rawSel = mo.selected_raw_material ?? sd.selected_raw_material;
+        const hasValidSel = rawSel !== undefined && rawSel !== null && rawSel !== '' && Number.isFinite(Number(rawSel));
+        const isMulti = Boolean(mo.isMulti ?? mo.configData?.is_multi);
+        const hasSelectableMat = isMulti || (typeof mo.getRawMaterialCount === 'function'
+            ? mo.getRawMaterialCount() > 1
+            : (Array.isArray(mo.raw_material?.[0]) && mo.raw_material[0].length > 1));
+        this._syncLiveServerCoords(mo, sched);
 
-        if (curSel !== targetIdx) {
+        if (hasSelectableMat && (!hasValidSel || parseInt(rawSel, 10) !== targetIdx)) {
             if (typeof mo.setRawMaterial === 'function') mo.setRawMaterial(targetIdx);
+            mo.selected_raw_material = targetIdx;
             sd.selected_raw_material = targetIdx;
             if (uw.GF?.loginController?.loginProxy?.onSaveMaterial) {
                 uw.GF.loginController.loginProxy.onSaveMaterial(mo, targetIdx);
@@ -29842,7 +32527,6 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         }
 
         const slotCount = Array.isArray(mo.raw_material) ? mo.raw_material.length : 1;
-        const isMulti = Boolean(mo.isMulti ?? mo.configData?.is_multi);
         const slotsToFill = [];
 
         for (let slotNum = 1; slotNum <= slotCount; slotNum++) {
@@ -29854,10 +32538,24 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
             if (matId > 0) slotsToFill.push({ slotNum, matId });
         }
 
-        if (slotsToFill.length === 0) return;
+        if (slotsToFill.length === 0) {
+            this._flushNetSafe(uw);
+            if (typeof mo.hasEnoughRawMaterials === 'function' && mo.hasEnoughRawMaterials() && !mo.is_working && typeof mo.produce === 'function') {
+                mo.produce();
+            }
+            const waitRem = typeof mo.nextProductTime === 'function' ? (Number(mo.nextProductTime()) || 0) : 0;
+            this._armItemTimer(key, waitRem > 0 ? (waitRem + 2.5) * 1000 : 1200);
+            return;
+        }
 
+        const reqCounts = new Map();
         for (const { matId } of slotsToFill) {
-            if (this._getStock(matId) < 1) {
+            reqCounts.set(matId, (reqCounts.get(matId) || 0) + 1);
+        }
+        for (const [matId, needQty] of reqCounts.entries()) {
+            const hasInModel = !uw.GF?.loginModel?.hasStorage || uw.GF.loginModel.hasStorage(matId);
+            if (!hasInModel || this._getStock(matId) < needQty) {
+                this._flushNetSafe(uw);
                 sched.error = `ينقص: ${this._getItemName(matId)}`;
                 sched.missingItemId = matId;
                 this._syncBadgeForKey(key);
@@ -29869,10 +32567,10 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         sched.error = null;
         sched.missingItemId = null;
         this._lastActionAt.set(key, now);
-        this._syncLiveServerCoords(mo);
 
         const gc = uw.GF?.gameController;
         if (gc) {
+            this._markPendingServerOp(key, 8000);
             for (const { slotNum, matId } of slotsToFill) {
                 if (isMulti && typeof gc._refillMapObject === 'function') {
                     gc._refillMapObject(mo, matId, slotNum, false);
@@ -29880,43 +32578,72 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
                     gc._feedMapObject(mo, matId, false);
                 }
             }
-            if (uw.NetUtils?.flush) uw.NetUtils.flush();
+            const stNow = Number(uw.ServerTime?.timestamp || Math.floor(Date.now() / 1000));
+            const curSt = Number(mo.start_time || 0);
+            if (!this._serverStartTimes) this._serverStartTimes = new Map();
+            if (curSt > 0) this._serverStartTimes.set(key, Math.max(stNow, curSt));
+            this._flushNetSafe(uw);
         }
 
         this._syncBadgeForKey(key);
         this._updateRowDom(key);
         const nextRem = (typeof mo.nextProductTime === 'function' ? Number(mo.nextProductTime()) || 0 : 0) || Number(mo.collect_in) || 5;
-        this._armItemTimer(key, (nextRem + 0.6) * 1000);
+        this._armItemTimer(key, (nextRem + 2.5) * 1000);
     }
 
     _feedExactAnimal(key, item, mo, sched, now) {
         const uw = this._uw();
+        if (this._isNetQueueBlocked(uw)) return;
         const sd = mo.serverData || {};
         const isMulti = Boolean(mo.isMulti ?? mo.configData?.is_multi);
+        this._syncLiveServerCoords(mo, sched);
 
         if (isMulti) {
             const targetProd = Math.max(0, Number(sched.productIndex) || 0);
-            const curProd = parseInt(mo.selected_product ?? sd.selected_product, 10) || 0;
-            if (curProd !== targetProd && typeof mo.switchProduct === 'function') {
-                mo.switchProduct(targetProd);
+            const rawProd = mo.selected_product ?? sd.selected_product;
+            const hasValidProd = rawProd !== undefined && rawProd !== null && rawProd !== '' && Number.isFinite(Number(rawProd));
+            if (!hasValidProd || parseInt(rawProd, 10) !== targetProd) {
+                if (typeof mo.switchProduct === 'function') mo.switchProduct(targetProd);
+                mo.selected_product = targetProd;
+                sd.selected_product = targetProd;
                 if (uw.NetUtils?.enqueue && uw.HttpConst?.SAVE_SELECTED_PRODUCT) {
                     uw.NetUtils.enqueue(uw.HttpConst.SAVE_SELECTED_PRODUCT, {
                         id: mo.id,
                         x: mo.grid_x,
                         y: mo.grid_y,
                         flip: typeof mo.getFlipValue === 'function' ? mo.getFlipValue() : 0,
-                        product: mo.selected_product
+                        product: targetProd
                     });
                 }
             }
         }
 
+        const maxRaw = Number(mo.max_raw_materials || 0);
+        const curRaw = typeof mo.getRawMaterials === 'function' ? (Number(mo.getRawMaterials()) || 0) : 0;
+        const canFeedNow = typeof mo.canFeed === 'function'
+            ? Boolean(mo.canFeed())
+            : (maxRaw <= 0 || curRaw < maxRaw);
+        if (!canFeedNow) {
+            this._flushNetSafe(uw);
+            const waitRem = typeof mo.nextProductTime === 'function' ? (Number(mo.nextProductTime()) || 0) : 0;
+            this._armItemTimer(key, waitRem > 0 ? (waitRem + 2.2) * 1000 : 1200);
+            return;
+        }
+
         const rawCfg = mo.configData?.raw_material;
         const fallbackMat = Array.isArray(rawCfg) ? (Array.isArray(rawCfg[0]) ? rawCfg[0][0] : rawCfg[0]) : rawCfg;
         const matId = Number(mo.raw_material_id || mo.raw_material || fallbackMat || 0);
-        if (!matId) return;
+        if (!matId) {
+            this._flushNetSafe(uw);
+            sched.error = 'خطأ: علف غير معروف';
+            this._syncBadgeForKey(key);
+            this._updateRowDom(key);
+            return;
+        }
 
-        if (this._getStock(matId) < 1) {
+        const hasInModel = !uw.GF?.loginModel?.hasStorage || uw.GF.loginModel.hasStorage(matId);
+        if (!hasInModel || this._getStock(matId) < 1) {
+            this._flushNetSafe(uw);
             sched.error = `ينقص: ${this._getItemName(matId)}`;
             sched.missingItemId = matId;
             this._syncBadgeForKey(key);
@@ -29927,22 +32654,26 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         sched.error = null;
         sched.missingItemId = null;
         this._lastActionAt.set(key, now);
-        this._syncLiveServerCoords(mo);
 
         const gc = uw.GF?.gameController;
         if (gc) {
+            this._markPendingServerOp(key, 8000);
             if (isMulti && typeof gc._refillMapObject === 'function') {
                 gc._refillMapObject(mo, matId, 0, false);
             } else if (!isMulti && typeof gc._feedMapObject === 'function') {
                 gc._feedMapObject(mo, matId, false);
             }
-            if (uw.NetUtils?.flush) uw.NetUtils.flush();
+            const stNow = Number(uw.ServerTime?.timestamp || Math.floor(Date.now() / 1000));
+            const curSt = Number(mo.start_time || 0);
+            if (!this._serverStartTimes) this._serverStartTimes = new Map();
+            if (curSt > 0) this._serverStartTimes.set(key, Math.max(stNow, curSt));
+            this._flushNetSafe(uw);
         }
 
         this._syncBadgeForKey(key);
         this._updateRowDom(key);
         const nextRem = (typeof mo.nextProductTime === 'function' ? Number(mo.nextProductTime()) || 0 : 0) || Number(mo.collect_in) || 5;
-        this._armItemTimer(key, (nextRem + 0.6) * 1000);
+        this._armItemTimer(key, (nextRem + 2.5) * 1000);
     }
 
     _completeSchedule(key, item, sched) {
@@ -29973,6 +32704,9 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
         sched.queue = [];
         sched.error = null;
         sched.missingItemId = null;
+        this._pendingOps?.delete(key);
+        this._pendingCollects?.delete(key);
+        this._safeCollectAt?.delete(key);
         const prevTimer = this._itemTimers.get(key);
         if (prevTimer) {
             clearTimeout(prevTimer);
@@ -30374,7 +33108,6 @@ SF.ProductionSchedulerModule = class ProductionSchedulerModule extends SF.Module
 };
 
 SF.modules.register(new SF.ProductionSchedulerModule());
-
 // --- File: features/QuestRequestsBreakdownModule.js ---
 window.SF = window.SF || {};
 
@@ -33160,9 +35893,6 @@ SF.QuestRequestsBreakdownModule = class QuestRequestsBreakdownModule extends SF.
 
     _getItemSourceName(itemId, itemData, subTask) {
         const cacheKey = Number(itemId) || 0;
-        if (cacheKey > 0 && this._machineCache[cacheKey]) {
-            return this._machineCache[cacheKey];
-        }
         const uw = this._uw();
         const gf = this._gf();
         const Config = uw.Config;
@@ -33179,7 +35909,26 @@ SF.QuestRequestsBreakdownModule = class QuestRequestsBreakdownModule extends SF.
             return `🏭 ${n}`;
         };
 
+        if (cacheKey > 0 && this._machineCache[cacheKey]) {
+            return this._machineCache[cacheKey];
+        }
+
         let resolved = '';
+        try {
+            const finder = uw.SF?.ownershipFinder || window.SF?.ownershipFinder;
+            if (cacheKey > 0 && finder && typeof finder.resolveProducersForItem === 'function') {
+                const res = finder.resolveProducersForItem(cacheKey, itemData, { skipPlacement: true });
+                if (res?.producers?.length > 0) {
+                    const top = res.producers[0];
+                    resolved = formatSourceObj(top.cfg || { id: top.id, name: top.name, type: top.cat?.key === 'tree' ? 'trees' : (top.cat?.key === 'animal' ? 'animals' : (top.cat?.key === 'seed' ? 'seeds' : 'gear')) });
+                    if (resolved) {
+                        this._machineCache[cacheKey] = resolved;
+                        return resolved;
+                    }
+                }
+            }
+        } catch (e) {}
+
         try {
             if (gf?.infoModel?.getAllMachines && itemData) {
                 const machines = gf.infoModel.getAllMachines(itemData, false);
@@ -34927,10 +37676,13 @@ SF.ZeroGasModule = class ZeroGasModule {
         this.isActive = true;
 
         const fnStr = function() {
-            let zeroGasTries = 0;
-            let netUtilsTries = 0;
+            let bootTries = 0;
+            let netUtilsHooked = false;
+            let zeroGasHooked = false;
             const initZeroGas = function() {
+                if (zeroGasHooked) return true;
                 if (window.GF && window.GF.loginModel && window.GF.loginModel.AppData && window.TreasureType) {
+                    zeroGasHooked = true;
                     
                     // Helper: robust OP type check (handles 'op', 'OP', TreasureType.OP, TreasureType.op)
                     const isOpType = function(type) {
@@ -34973,61 +37725,253 @@ SF.ZeroGasModule = class ZeroGasModule {
                         });
                     } catch(e) {}
 
+                    // 4. Native Timing & House Sync Guards (prevents "not products" & "update house item state failed")
+                    try {
+                        const hookAutoSkew = function(cls, method, checkFn) {
+                            if (cls?.prototype && typeof cls.prototype[method] === 'function' && !cls.prototype[method].__sfZgHooked) {
+                                const orig = cls.prototype[method];
+                                const wrapped = function() {
+                                    if (checkFn.apply(this, arguments) === false) return;
+                                    return orig.apply(this, arguments);
+                                };
+                                wrapped.__sfZgHooked = true;
+                                cls.prototype[method] = wrapped;
+                            }
+                        };
+
+                        // Sync server start_time when server responds later than optimistic client feed/refill
+                        const syncUpdateStartTime = function(cls) {
+                            if (cls?.prototype && typeof cls.prototype.update === 'function' && !cls.prototype.update.__sfZgUpdHooked) {
+                                const origUpd = cls.prototype.update;
+                                const wrappedUpd = function(srvObj) {
+                                    try {
+                                        if (srvObj && Number(srvObj.start_time || 0) > Number(this.start_time || 0)) {
+                                            this._updateST = true;
+                                        }
+                                    } catch (e) {}
+                                    return origUpd.apply(this, arguments);
+                                };
+                                wrappedUpd.__sfZgUpdHooked = true;
+                                cls.prototype.update = wrappedUpd;
+                            }
+                        };
+                        syncUpdateStartTime(window.Machine);
+                        syncUpdateStartTime(window.Animal);
+
+                        // Keep CollectManager.makeOrder synced with server when auto-collect is normalized to auto=0
+                        if (window.CollectManager?.prototype && typeof window.CollectManager.prototype.makeOrder === 'function' && !window.CollectManager.prototype.makeOrder.__sfZgHooked) {
+                            const origMakeOrder = window.CollectManager.prototype.makeOrder;
+                            const wrappedMakeOrder = function(ware, itemId, isAuto) {
+                                const res = origMakeOrder.apply(this, arguments);
+                                try {
+                                    if (isAuto && ware && ware.task && window.NetUtils?.enqueue) {
+                                        window.NetUtils.enqueue(window.HttpConst?.MULTI_COLLECT_BUILDING || 'multi_collect_building.save_data', {
+                                            mcid: this.mcid, key: this.cataKey, action: 'make', wareId: ware.ware_id, itemId: itemId
+                                        });
+                                    }
+                                } catch (e) {}
+                                return res;
+                            };
+                            wrappedMakeOrder.__sfZgHooked = true;
+                            window.CollectManager.prototype.makeOrder = wrappedMakeOrder;
+                        }
+
+                        // Defer native BeeHouse auto-collect by +2s skew so feed_beehouse & PHP time() settle
+                        hookAutoSkew(window.BeeHouseProduct, 'onProducted', function() {
+                            try {
+                                const stNow = Number(window.ServerTime?.timestamp || 0);
+                                const st = Number(this.start_time || 0);
+                                const cin = Number(this.collect_in || 0);
+                                if (this.automatic && st > 0 && cin > 0 && stNow > 0 && stNow < st + cin + 2) {
+                                    this.lefttime = (st + cin + 2) - stNow;
+                                    this.stopTimer?.();
+                                    this.showTimerLeft?.();
+                                    return false;
+                                }
+                            } catch (e) {}
+                        });
+
+                        // Defer HarvestHouse auto-collect by +2s skew
+                        hookAutoSkew(window.CircleOfCollectsModel, 'checkItem', function(item) {
+                            try {
+                                if (!item || Number(item.automatic) !== 1) return true;
+                                const cfg = window.Config?.Store_GetItemData?.(item.id);
+                                const cin = Number(cfg?.collect_in || 0);
+                                const st = Number(item.start_time || 0);
+                                const stNow = Number(window.ServerTime?.timestamp || 0);
+                                if (cfg && cin > 0 && st > 0 && stNow > 0) {
+                                    const step = cfg.collect_max ? (cin / Number(cfg.collect_max)) : cin;
+                                    if (stNow < st + step + 2) return false;
+                                }
+                            } catch (e) {}
+                        });
+
+                        // Defer TreeHaven auto-collect by +2s skew
+                        hookAutoSkew(window.TreeHavenController, 'checkItem', function(item) {
+                            try {
+                                if (!item || !item.automatic) return true;
+                                const cfg = window.Config?.Store_GetItemData?.(item.itemid);
+                                const cin = Number(cfg?.collect_in || 0);
+                                const st = Number(item.start_time || 0);
+                                const stNow = Number(window.ServerTime?.timestamp || 0);
+                                if (cin > 0 && st > 0 && stNow > 0 && stNow < st + cin + 2) return false;
+                            } catch (e) {}
+                        });
+                    } catch (e) {}
+
                     console.log('[SF-ZeroGas] Hooked OP verification & locked AppData.op successfully!');
-                } else if (++zeroGasTries < 15) {
-                    setTimeout(initZeroGas, 2000);
+                    return true;
                 }
+                return false;
+            };
+
+            // Only strip automation/OP flags from direct production/harvest actions;
+            // NEVER delete required fields from house state update commands (fixes "update house item state failed").
+            const stripPayloadActions = new Set([
+                'collect_product.save_data',
+                'feed_object.save_data',
+                'refill_object.save_data',
+                'add_plant.save_data',
+                'plant_seeds.save_data',
+                'harvest_plants.save_data',
+                'water_tree.save_data',
+                'doublefertilize.save_data',
+                'fertilize.save_data',
+                'doubleplantfertilizer.save_data',
+                'multi_fertilize.save_data',
+                'multi_doubleFertilize.save_data',
+                'pollinate.save_data',
+                'pollinate_beehouse.save_data',
+                'collect_working.collect_working',
+                'drier_machine.save_data',
+                'drier_machine_batch.save_data'
+            ]);
+            const forbiddenKeys = [
+                'op_cost', 'useOp', 'automatic', 'isAuto',
+                'automation', 'auto', 'gas', 'is_auto', 'automate', 'is_automatic'
+            ];
+
+            const immediateFlushMethods = new Set([
+                'feed_object',
+                'refill_object',
+                'feed_beehouse',
+                'collect_beehouse',
+                'collect_harvest_house'
+            ]);
+            let flushScheduled = false;
+            const scheduleImmediateFlush = function() {
+                if (flushScheduled) return;
+                flushScheduled = true;
+                queueMicrotask(function() {
+                    flushScheduled = false;
+                    try {
+                        const nu = window.NetUtils;
+                        if (!nu || nu.sendable === false || typeof nu.flush !== 'function') return;
+                        const nm = nu.netManager;
+                        if (nm?.topBatch?.state === 4) return;
+                        if (!nm?.curBatch || nm.curBatch.cmdLen > 0) nu.flush();
+                    } catch (e) {}
+                });
+            };
+
+            const sanitizeNetCall = function(action, payload) {
+                try {
+                    const actStr = String(action || '');
+                    const baseMethod = actStr.split('.')[0];
+                    const isRequestCall = Boolean(payload && typeof payload === 'object' && payload.needResponse && payload.needResponse !== actStr);
+
+                    // Layer 1: Block server-side automation state toggles so DB never diverges from manual collect payloads
+                    if (!isRequestCall && (
+                        baseMethod === 'toggle_automation' ||
+                        baseMethod === 'toggle_automation_house' ||
+                        baseMethod === 'harvest_house_automation' ||
+                        (baseMethod === 'Building/TreeHaven' && payload?.action === 'setAuto') ||
+                        (baseMethod === 'multi_collect_building' && payload?.action === 'set_auto')
+                    )) {
+                        console.log(`[SF-ZeroGas] Blocked ${action} → server never knows auto-run is ON`);
+                        return false;
+                    }
+
+                    // Layer 1.5: Aggressively block ALL non-.save_data tracking, error reporting, and telemetry!
+                    if (!isRequestCall && !(actStr && actStr.endsWith('.save_data'))) {
+                        const actLow = actStr.toLowerCase();
+                        if (actLow.match(/\b(log|track|analytic|report|metrics|adjust\.com|appsflyer|sentry|datadog|telemetry|pixel|bugsnag|error|debug|monitor|detect|cheat|ban|suspicious)\b/) &&
+                            !actLow.includes('login') && !actLow.includes('dialog')) {
+                            console.log(`[SF-ZeroGas] 🛑 BLOCKED TELEMETRY: ${action}`);
+                            return false;
+                        }
+                    }
+
+                    if (payload && typeof payload === 'object' && actStr) {
+                        // Layer 2a: Normalize House collect commands to manual (preserves required field without OP)
+                        if (baseMethod === 'collect_beehouse') {
+                            payload.automatic = false;
+                        } else if (baseMethod === 'collect_harvest_house') {
+                            payload.auto = 0;
+                        } else if (baseMethod === 'Building/TreeHaven' && payload.action === 'collect') {
+                            payload.automatic = 0;
+                        } else if (baseMethod === 'multi_collect_building' && payload.action === 'collect') {
+                            payload.auto = 0;
+                        } else if (stripPayloadActions.has(actStr)) {
+                            // Layer 2b: Strip automation flags ONLY from targeted direct production payloads
+                            for (let i = 0; i < forbiddenKeys.length; i++) {
+                                const k = forbiddenKeys[i];
+                                if (Object.prototype.hasOwnProperty.call(payload, k)) {
+                                    delete payload[k];
+                                }
+                            }
+                        }
+
+                        // Flush production/house feed & collect packets on microtask instead of waiting 5s in micro.Batch
+                        if (!isRequestCall && (
+                            immediateFlushMethods.has(baseMethod) ||
+                            (baseMethod === 'Building/TreeHaven' && payload.action === 'collect') ||
+                            (baseMethod === 'multi_collect_building' && (payload.action === 'collect' || payload.action === 'make'))
+                        )) {
+                            scheduleImmediateFlush();
+                        }
+                    }
+                } catch(e) {}
+                return true;
             };
 
             const initNetUtils = function() {
-                if (window.NetUtils && window.NetUtils.enqueue) {
-                    const orig_enqueue = window.NetUtils.enqueue;
-                    window.NetUtils.enqueue = function(action, payload) {
-                        try {
-                            // Layer 1: Block toggle_automation from reaching server
-                            // (client-side state is already set before this call)
-                            if (action === 'toggle_automation.save_data') {
-                                console.log('[SF-ZeroGas] Blocked toggle_automation → server never knows auto-run is ON');
-                                return;
-                            }
-                            
-                            // CRITICAL: Allow .save_data commands through — these are essential 
-                            // for game state persistence (crop planting, harvesting, saves, etc.)
-                            if (action && action.endsWith('.save_data')) {
-                                // Let it pass through to original enqueue
-                            } else {
-                                // Layer 1.5: Aggressively block ALL tracking, error reporting, and telemetry!
-                                const actLow = (action || '').toLowerCase();
-                                if (actLow.match(/(log|track|analytic|report|metrics|adjust\.com|appsflyer|sentry|datadog|telemetry|pixel|bugsnag|error|debug|monitor|detect|cheat|ban|suspicious)/) && 
-                                    !actLow.includes('login') && !actLow.includes('dialog')) {
-                                    console.log(`[SF-ZeroGas] 🛑 BLOCKED TELEMETRY: ${action}`);
-                                    return;
-                                }
-                            }
+                if (window.NetUtils && typeof window.NetUtils.enqueue === 'function') {
+                    if (!window.NetUtils.enqueue.__sfZeroGasHooked) {
+                        const orig_enqueue = window.NetUtils.enqueue;
+                        const wrappedEnqueue = function(action, payload) {
+                            if (!sanitizeNetCall(action, payload)) return;
+                            return orig_enqueue.apply(this, arguments);
+                        };
+                        wrappedEnqueue.__sfZeroGasHooked = true;
+                        window.NetUtils.enqueue = wrappedEnqueue;
+                        console.log('[SF-ZeroGas] Hooked NetUtils successfully!');
+                    }
+                    if (window.NetUtils.netManager && typeof window.NetUtils.netManager.enqueue === 'function' && !window.NetUtils.netManager.enqueue.__sfZeroGasHooked) {
+                        const orig_mgr_enqueue = window.NetUtils.netManager.enqueue;
+                        const wrappedMgrEnqueue = function(action, payload) {
+                            if (!sanitizeNetCall(action, payload)) return;
+                            return orig_mgr_enqueue.apply(this, arguments);
+                        };
+                        wrappedMgrEnqueue.__sfZeroGasHooked = true;
+                        window.NetUtils.netManager.enqueue = wrappedMgrEnqueue;
+                    }
+                    netUtilsHooked = true;
+                    return true;
+                }
+                return false;
+            };
 
-                            // Layer 2: Strip automation flags from payloads
-                            if (payload) {
-                                const forbiddenKeys = [
-                                    'op_cost', 'useOp', 'automatic', 'isAuto', 
-                                    'automation', 'auto', 'gas', 'is_auto', 'automate', 'is_automatic'
-                                ];
-                                forbiddenKeys.forEach(k => {
-                                    if (payload.hasOwnProperty(k)) {
-                                        delete payload[k];
-                                    }
-                                });
-                            }
-                        } catch(e) {}
-                        return orig_enqueue.apply(this, arguments);
-                    };
-                    console.log('[SF-ZeroGas] Hooked NetUtils successfully!');
-                } else if (++netUtilsTries < 15) {
-                    setTimeout(initNetUtils, 2000);
+            // Install NetUtils hook BEFORE enabling AppData.op spoof so zero house packets escape unhooked
+            const bootstrap = function() {
+                const netReady = initNetUtils();
+                const gasReady = netReady ? initZeroGas() : false;
+                if ((!netReady || !gasReady) && ++bootTries < 300) {
+                    setTimeout(bootstrap, 100);
                 }
             };
 
-            setTimeout(initZeroGas, 3000);
-            setTimeout(initNetUtils, 3500);
+            bootstrap();
         };
 
         const tryInject = () => {
